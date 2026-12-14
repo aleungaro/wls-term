@@ -1,0 +1,36 @@
+# Changelog
+
+Notable highlights for each release of **wls-term** (formerly `niri-term`).
+
+## v1.14.0 (2026-12-14)
+- **Rebranded to `wls-term` (Wayland Simple Term):** Clean-break rename across binary, Wayland `app_id`, `~/.config/wls-term/config`, `WLS_TERM_FONT`, `TERM_PROGRAM`, `XTVERSION`, Arch `PKGBUILD`, desktop entry, man page, and CI/Release workflows.
+- **Supply-Chain & CI Polish:** Updated `pin-project-lite` off yanked release, added `deny.toml` (`cargo-deny`) and `shellcheck` checks in CI.
+
+## v1.13.0 – v1.13.2
+- **Clickable URLs & Triple-Click Selection (`v1.13.0`):** Sparse `OSC 8` hyperlinks and plain-text `http(s)://` URL detection (`Ctrl+Hover` underline + `Ctrl+Click` via `xdg-open`), plus triple-click full logical-line selection.
+- **Hardening & Speed Recovery (`v1.13.1` – `v1.13.2`):** Lazy ref-counted `HyperlinkStore` with `grid_op_budget` enforcement, `O(N)` plain-text URL scanning, strict URL/opener validation, 40-char SHA-pinned GitHub Actions, `Pen::eff_cell` fast ASCII path, and `render_row` de-bloating (`-67%` size, zero stack probe).
+
+## v1.12.1
+- **Double-Buffered `SlotPool` & Performance:** Persistent 2-slot SHM buffer ring (`256 MiB` / 2-in-flight cap), branchless SSE2 SWAR glyph blitting, lazy pre-dilated bold cache, inline `sqrtss` (eliminating `libm.so.6`), and `memchr`-accelerated parser scanning.
+- **Security & CI:** `OSC 52` switched to opt-in (default off), `overlayfs` rejected for font `mmap`, `8M`-cell scrollback cap, and added GitHub Actions CI & release workflows.
+
+## v1.11.0
+- **Full TUI Compliance:** Pure-Rust Unicode 16.0 display widths & grapheme-cluster tracking (`VS16`/`VS15`/`ZWJ`/skin-tones/flags/keycaps), `xterm-256color` VT parity, Kitty keyboard protocol + `modifyOtherKeys`, cell-clipped glyph blitting, and epoch-tracked `?2026` synchronized output.
+- **Benchmarks:** Added comprehensive [BENCHMARKS.md](BENCHMARKS.md) suite.
+
+## v1.10.0
+- **Native Headerbar Controls:** Added anti-aliased top-bar close button (`×`) and Wayland `xdg_toplevel` headerbar move, double-click maximize, and right-click window menu interactions.
+
+## v1.9.0 – v1.9.5
+- **Arch Linux Packaging (`v1.9.0`):** Added `extra/PKGBUILD`, `.SRCINFO`, man page, `.desktop` entry, and SVG icon.
+- **Security Convergence (`v1.9.1` – `v1.9.4`):** Multi-pass hardening of OSC/VT/grid/rasterizer budgets, non-blocking clipboard pipes, `SYS_close_range` PTY isolation, `fstatfs` font `mmap` checks, and `/proc` inspection limits.
+- **Performance & Idle Polish (`v1.9.5`):** CSI span coalescing, 24-byte `RasterizedGlyph`, fat LTO, and `0.0` idle wakeups/sec via foreground-poll backoff.
+
+## v1.8
+- Fractional scaling (`wp_fractional_scale_v1` + `wp_viewporter`), primary selection, 12-byte SGR `Cell`, full mouse reporting, partial damage tracking, and CLI exec/window-identity flags.
+
+## v1.0 – v1.0.2
+- Pixel-exact procedural Unicode box drawing, block elements, and Braille rendering; live smart-shortened CWD in the top bar; initial Arch packaging and PTY/VT/clipboard fixes.
+
+## v0.1 – v0.8.2
+- Initial native Wayland terminal emulator, lazy `ttf-parser` rasterizer + `mmap` fonts (`~90%` RAM reduction), O(1) circular grid & scrollback, native Wayland clipboard/selection, config file support, and async-signal-safe PTY fork hardening.
