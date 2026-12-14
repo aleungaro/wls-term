@@ -21,6 +21,6 @@ pkgbase = wls-term
 	optdepends = xdg-utils: open clicked URLs with Ctrl+Click
 	options = !lto
 	source = wls-term-1.14.0.tar.gz::https://github.com/aleungaro/wls-term/archive/refs/tags/v1.14.0.tar.gz
-	sha256sums = SKIP
+	sha256sums = 4a94d51ca975397b758a1275b60ce751a6d44abf4bbd173922f23fe9657b0c17
 
 pkgname = wls-term
