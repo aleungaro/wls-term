@@ -77,7 +77,7 @@ impl Default for AppConfig {
     }
 }
 
-/// Returns `$XDG_CONFIG_HOME/niri-term/config` (when absolute) or `~/.config/niri-term/config`.
+/// Returns `$XDG_CONFIG_HOME/wls-term/config` (when absolute) or `~/.config/wls-term/config`.
 pub fn default_config_path() -> Option<PathBuf> {
     let xdg = env::var("XDG_CONFIG_HOME").ok();
     let home = env::var("HOME").ok();
@@ -88,14 +88,14 @@ fn default_config_path_from(xdg: Option<&str>, home: Option<&str>) -> Option<Pat
     if let Some(xdg) = xdg {
         let trimmed = xdg.trim();
         if !trimmed.is_empty() && Path::new(trimmed).is_absolute() {
-            return Some(PathBuf::from(trimmed).join("niri-term").join("config"));
+            return Some(PathBuf::from(trimmed).join("wls-term").join("config"));
         }
     }
     let home = home?;
     if home.trim().is_empty() {
         return None;
     }
-    Some(PathBuf::from(home).join(".config").join("niri-term").join("config"))
+    Some(PathBuf::from(home).join(".config").join("wls-term").join("config"))
 }
 
 enum ReadConfigError {
@@ -348,7 +348,7 @@ mod tests {
     #[test]
     fn parses_valid_config_with_unquoted_hex_and_comments() {
         let doc = r##"
-            # Custom niri-term config
+            # Custom wls-term config
             background = #1e1e2e
             foreground = "#cdd6f4"
             font_size = 16.5
@@ -523,7 +523,7 @@ mod tests {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = env::temp_dir().join(format!(
-            "niri-term-config-test-{}-{}-{label}",
+            "wls-term-config-test-{}-{}-{label}",
             std::process::id(),
             id
         ));
@@ -614,13 +614,13 @@ mod tests {
     fn default_config_path_requires_absolute_xdg_config_home() {
         assert_eq!(
             default_config_path_from(Some("/etc/xdg/custom"), Some("/home/alice")),
-            Some(PathBuf::from("/etc/xdg/custom/niri-term/config"))
+            Some(PathBuf::from("/etc/xdg/custom/wls-term/config"))
         );
 
         for rel in ["./evil", "relative/dir", "../escape", "   ", ""] {
             assert_eq!(
                 default_config_path_from(Some(rel), Some("/home/alice")),
-                Some(PathBuf::from("/home/alice/.config/niri-term/config")),
+                Some(PathBuf::from("/home/alice/.config/wls-term/config")),
                 "expected relative/empty XDG_CONFIG_HOME '{rel}' to fall back to $HOME/.config"
             );
         }

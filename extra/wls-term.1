@@ -1,16 +1,16 @@
-.TH NIRI-TERM 1 "2026-12-08" "niri-term 1.13.2" "User Commands"
+.TH WLS-TERM 1 "2026-12-14" "wls-term 1.14.0" "User Commands"
 .SH NAME
-niri-term \- minimal native Wayland terminal emulator tailored for niri
+wls-term \- Wayland Simple Term, a minimal native Wayland terminal emulator
 .SH SYNOPSIS
-.B niri-term
+.B wls-term
 .RI [ OPTIONS ]
 .RI [ "\-e CMD " [ ARGS ...]]
 .br
-.B niri-term
+.B wls-term
 .RI [ OPTIONS ]
 .RI [ "\-\- CMD " [ ARGS ...]]
 .SH DESCRIPTION
-.B niri-term
+.B wls-term
 is a lightweight, single-threaded native Wayland terminal emulator written in
 Rust with
 .B wl_shm
@@ -58,8 +58,8 @@ Show application name, version, and usage information, then exit.
 .BR \-V ", " \-\-version
 Show application name and version, then exit.
 .SH CONFIGURATION
-Unless \fB\-c\fR is given, \fBniri-term\fR loads
-\fI$XDG_CONFIG_HOME/niri-term/config\fR (or \fI~/.config/niri-term/config\fR).
+Unless \fB\-c\fR is given, \fBwls-term\fR loads
+\fI$XDG_CONFIG_HOME/wls-term/config\fR (or \fI~/.config/wls-term/config\fR).
 Files use \fBkey = value\fR syntax with full-line \fB#\fR comments (max 64 KiB).
 CLI options always override config file values.
 .TP
@@ -136,7 +136,7 @@ the compositor, or right-click the top bar to open the compositor window menu
 (\fBxdg_toplevel.show_window_menu\fR).
 .SH ENVIRONMENT
 .TP
-.B NIRI_TERM_FONT
+.B WLS_TERM_FONT
 TrueType font file path; overrides the \fBfont\fR config key and system lookup.
 .TP
 .B XDG_CONFIG_HOME

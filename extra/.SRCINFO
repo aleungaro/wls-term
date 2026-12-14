@@ -1,8 +1,8 @@
-pkgbase = niri-term
-	pkgdesc = Minimal, lightweight native Wayland terminal emulator tailored for niri
-	pkgver = 1.13.2
+pkgbase = wls-term
+	pkgdesc = Wayland Simple Term — minimal, lightweight native Wayland terminal emulator
+	pkgver = 1.14.0
 	pkgrel = 1
-	url = https://github.com/aleungaro/niri-term
+	url = https://github.com/aleungaro/wls-term
 	arch = x86_64
 	arch = aarch64
 	license = MIT
@@ -20,7 +20,7 @@ pkgbase = niri-term
 	optdepends = fontconfig: automatic monospace font lookup via fc-match
 	optdepends = xdg-utils: open clicked URLs with Ctrl+Click
 	options = !lto
-	source = niri-term-1.13.2.tar.gz::https://github.com/aleungaro/niri-term/archive/refs/tags/v1.13.2.tar.gz
-	sha256sums = bd17ae7dc8ad644efbfbd7af6dc740fb806d87b1f3d28900b37a66e0dbabe183
+	source = wls-term-1.14.0.tar.gz::https://github.com/aleungaro/wls-term/archive/refs/tags/v1.14.0.tar.gz
+	sha256sums = SKIP
 
-pkgname = niri-term
+pkgname = wls-term

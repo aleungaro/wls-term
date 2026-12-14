@@ -66,7 +66,7 @@ use clipboard_state::WaylandClipboard;
 use pointer_state::{PointerState, WHEEL_LINES_PER_NOTCH};
 use protocols::FractionalScaleState;
 
-pub const APP_NAME: &str = "niri-term";
+pub const APP_NAME: &str = "wls-term";
 pub const INITIAL_WIDTH: u32 = 820;
 pub const INITIAL_HEIGHT: u32 = 540;
 pub const MAX_LOGICAL_DIM: u32 = 8192;

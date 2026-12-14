@@ -639,7 +639,7 @@ mod tests {
     fn make_params<'a>(term: &'a Terminal, dirty: DirtyState) -> FrameParams<'a> {
         FrameParams {
             term,
-            topbar_label: "niri-term",
+            topbar_label: "wls-term",
             topbar_cwd: Some("~/src"),
             has_active_command: false,
             show_topbar: true,

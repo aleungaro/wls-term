@@ -74,14 +74,14 @@ jobs:
           bash -n extra/PKGBUILD
           shellcheck -s bash -e SC2034,SC2154 extra/PKGBUILD
 
-          GROFF_WARNINGS="$(groff -man -Tutf8 -ww -z extra/niri-term.1 2>&1)"
+          GROFF_WARNINGS="$(groff -man -Tutf8 -ww -z extra/wls-term.1 2>&1)"
           if [[ -n "$GROFF_WARNINGS" ]]; then
             echo "Manpage groff warnings:" >&2
             echo "$GROFF_WARNINGS" >&2
             exit 1
           fi
 
-          desktop-file-validate extra/niri-term.desktop
+          desktop-file-validate extra/wls-term.desktop
 
           echo "CARGO_VERSION=${CARGO_VERSION}" >> "$GITHUB_ENV"
 
@@ -99,8 +99,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ACTUAL_VERSION="$(./target/release/niri-term --version)"
-          EXPECTED_VERSION="niri-term ${CARGO_VERSION}"
+          ACTUAL_VERSION="$(./target/release/wls-term --version)"
+          EXPECTED_VERSION="wls-term ${CARGO_VERSION}"
           if [[ "$ACTUAL_VERSION" != "$EXPECTED_VERSION" ]]; then
             echo "Binary version mismatch: got '${ACTUAL_VERSION}', expected '${EXPECTED_VERSION}'" >&2
             exit 1

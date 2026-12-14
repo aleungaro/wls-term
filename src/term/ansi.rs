@@ -1348,7 +1348,7 @@ impl Perform for Terminal {
                     self.queue_reply(b"\x1b[>0;101;0c");
                 }
                 'q' if first == 0 => {
-                    let reply = format!("\x1bP>|niri-term {}\x1b\\", env!("CARGO_PKG_VERSION"));
+                    let reply = format!("\x1bP>|wls-term {}\x1b\\", env!("CARGO_PKG_VERSION"));
                     self.queue_reply(reply.as_bytes());
                 }
                 'u' => {

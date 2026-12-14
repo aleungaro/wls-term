@@ -375,7 +375,7 @@ pub fn draw_topbar(
         return bar_height;
     }
 
-    // 2. Centered app name (`niri-term`) or active foreground command (`nvim`, `cargo`, ...).
+    // 2. Centered app name (`wls-term`) or active foreground command (`nvim`, `cargo`, ...).
     let label_len = params.label.chars().count();
     let truncated = label_len > max_center_chars;
     let display_len = label_len.min(max_center_chars);
@@ -560,7 +560,7 @@ fn shorten_cwd_into(path: &str, max_chars: usize, out: &mut [char]) -> usize {
 }
 
 /// Fits a directory path into `max_chars` by abbreviating intermediate segments first
-/// (`~/Projects/niri-term/src` -> `~/P/n/src`), then left-truncating with `…` if still wide.
+/// (`~/Projects/wls-term/src` -> `~/P/w/src`), then left-truncating with `…` if still wide.
 #[cfg(test)]
 pub fn shorten_cwd(path: &str, max_chars: usize) -> String {
     let mut buf = [' '; 256];
@@ -617,10 +617,10 @@ mod tests {
     #[test]
     fn shortens_deep_paths_intelligently() {
         assert_eq!(
-            shorten_cwd("~/Projects/niri-term", 30),
-            "~/Projects/niri-term"
+            shorten_cwd("~/Projects/wls-term", 30),
+            "~/Projects/wls-term"
         );
-        assert_eq!(shorten_cwd("~/Projects/niri-term/src", 12), "~/P/n/src");
+        assert_eq!(shorten_cwd("~/Projects/wls-term/src", 12), "~/P/w/src");
         assert_eq!(
             shorten_cwd("~/Projects/super-long-folder-name", 12),
             "…folder-name"
@@ -641,7 +641,7 @@ mod tests {
             &mut font,
             TopbarParams {
                 label: "nvim",
-                cwd: Some("~/Projects/niri-term"),
+                cwd: Some("~/Projects/wls-term"),
                 has_active_command: true,
                 scroll_offset: 12,
                 scale_120: 120,
@@ -686,7 +686,7 @@ mod tests {
             &mut canvas,
             &mut font,
             TopbarParams {
-                label: "niri-term",
+                label: "wls-term",
                 cwd: Some("~/src"),
                 has_active_command: false,
                 scroll_offset: 0,
@@ -781,7 +781,7 @@ mod tests {
                 &mut font,
                 TopbarParams {
                     label: "very-long-active-command-name-that-tests-truncation",
-                    cwd: Some("~/Projects/niri-term"),
+                    cwd: Some("~/Projects/wls-term"),
                     has_active_command: true,
                     scroll_offset: 42,
                     scale_120: 120,
@@ -843,7 +843,7 @@ mod tests {
                 &mut canvas,
                 &mut font,
                 TopbarParams {
-                    label: "niri-term",
+                    label: "wls-term",
                     cwd: Some("~/src"),
                     has_active_command: false,
                     scroll_offset: 0,

@@ -71,13 +71,13 @@ pub fn parse_cli_or_exit() -> AppConfig {
 pub fn help_message() -> String {
     format!(
         "{PKG_NAME} {PKG_VERSION}
-Minimal native Wayland terminal emulator for niri
+Wayland Simple Term — minimal native Wayland terminal emulator
 
 USAGE:
     {PKG_NAME} [OPTIONS] [-e <CMD> [ARGS...] | -- <CMD> [ARGS...]]
 
 OPTIONS:
-    -c, --config <PATH>               Load config file (default: ~/.config/niri-term/config)
+    -c, --config <PATH>               Load config file (default: ~/.config/wls-term/config)
     -b, --bg, --background <COLOR>    Set terminal background color (default: #181825)
                                       Accepts #RRGGBB, #RGB, or presets:
                                       default, mocha, black, charcoal, slate, navy,
@@ -177,7 +177,7 @@ where
         idx += 1;
     }
 
-    // Load defaults + config file (`~/.config/niri-term/config` or `-c <PATH>`).
+    // Load defaults + config file (`~/.config/wls-term/config` or `-c <PATH>`).
     let mut cfg = match explicit_config.as_deref() {
         Some(path) => load_config_file(Some(path))?,
         None if load_default_config => load_config_file(None)?,
@@ -347,11 +347,11 @@ mod tests {
         let out = parse_args_with_options(
             [
                 "-D",
-                "~/projects/niri-term",
+                "~/projects/wls-term",
                 "-t",
                 "Dev Shell",
                 "--app-id",
-                "niri-term-dev",
+                "wls-term-dev",
                 "--no-topbar",
                 "--no-osc52",
             ],
@@ -361,9 +361,9 @@ mod tests {
         .expect("parse new flags");
         match out {
             CliOutcome::Run(cfg) => {
-                assert_eq!(cfg.working_dir.as_deref(), Some("/home/alice/projects/niri-term"));
+                assert_eq!(cfg.working_dir.as_deref(), Some("/home/alice/projects/wls-term"));
                 assert_eq!(cfg.title.as_deref(), Some("Dev Shell"));
-                assert_eq!(cfg.app_id.as_deref(), Some("niri-term-dev"));
+                assert_eq!(cfg.app_id.as_deref(), Some("wls-term-dev"));
                 assert!(!cfg.topbar);
                 assert!(!cfg.osc52);
                 assert_eq!(cfg.command, None);
@@ -396,7 +396,7 @@ mod tests {
 
     #[test]
     fn command_e_and_double_dash_capture_args_verbatim() {
-        // `-e ls -la` must pass `["ls", "-la"]` without parsing `-la` as a niri-term flag.
+        // `-e ls -la` must pass `["ls", "-la"]` without parsing `-la` as a wls-term flag.
         let out_e = parse_args_with_options(
             ["--no-topbar", "-e", "ls", "-la", "--help", "-V", "-c", "ignored"],
             false,
@@ -460,7 +460,7 @@ mod tests {
     #[test]
     fn explicit_config_is_overridden_by_cli_flags() {
         let path = env::temp_dir().join(format!(
-            "niri-term-cli-test-{}.conf",
+            "wls-term-cli-test-{}.conf",
             process::id()
         ));
         std::fs::write(
@@ -494,7 +494,7 @@ mod tests {
         assert!(parse_args_with_options(["--bg"], false, None).is_err());
         assert!(parse_args_with_options(["--config"], false, None).is_err());
         assert!(
-            parse_args_with_options(["--config", "/nonexistent/niri-term-missing.conf"], false, None)
+            parse_args_with_options(["--config", "/nonexistent/wls-term-missing.conf"], false, None)
                 .is_err()
         );
         assert!(parse_args_with_options(["--scrollback", "9999999"], false, None).is_err());
@@ -517,7 +517,7 @@ mod tests {
     #[test]
     fn sanitizes_and_caps_cli_title_and_app_id() {
         let dirty_title = " \x1b]0;Dev\x07\u{202E}Shell\0\r\n ";
-        let dirty_app_id = "\u{2066}niri\x00-term\x1b\u{200F}";
+        let dirty_app_id = "\u{2066}wls\x00-term\x1b\u{200F}";
         let out = parse_args_with_options(
             ["-t", dirty_title, "--app-id", dirty_app_id],
             false,
@@ -527,7 +527,7 @@ mod tests {
         match out {
             CliOutcome::Run(cfg) => {
                 assert_eq!(cfg.title.as_deref(), Some("]0;DevShell"));
-                assert_eq!(cfg.app_id.as_deref(), Some("niri-term"));
+                assert_eq!(cfg.app_id.as_deref(), Some("wls-term"));
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -592,7 +592,7 @@ mod tests {
                 "--title",
                 "\x1b  \u{200B}Dev\u{2028}Shell\u{2029}\u{FEFF}\u{E0041}  \x07",
                 "--app-id",
-                "\u{200B} \x1b niri\u{00AD}\u{034F}\u{180E}\u{2060}\u{206F}-term \x07",
+                "\u{200B} \x1b wls\u{00AD}\u{034F}\u{180E}\u{2060}\u{206F}-term \x07",
             ],
             false,
             None,
@@ -601,7 +601,7 @@ mod tests {
         match out {
             CliOutcome::Run(cfg) => {
                 assert_eq!(cfg.title.as_deref(), Some("DevShell"));
-                assert_eq!(cfg.app_id.as_deref(), Some("niri-term"));
+                assert_eq!(cfg.app_id.as_deref(), Some("wls-term"));
             }
             other => panic!("unexpected: {other:?}"),
         }

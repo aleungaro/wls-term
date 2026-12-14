@@ -242,7 +242,7 @@ mod tests {
     fn normal_osc_title_and_osc52_split_1_byte_match_raw_vte() {
         // Includes UTF-8 smart quotes `“` (E2 80 9C) and `”` (E2 80 9D) inside OSC 0 and text.
         let stream = concat!(
-            "\x1b]0;“niri-term”\x07",
+            "\x1b]0;“wls-term”\x07",
             "\x1b]52;c;aGVsbG8gd29ybGQ=\x1b\\",
             "\x1b]10;?\x07",
             "ok “”╝▝"
@@ -260,7 +260,7 @@ mod tests {
         feed_chunks(&mut bounded_parser, &mut bounded_term, stream, 1);
 
         assert_eq!(bounded_term.osc_title, raw_term.osc_title);
-        assert_eq!(bounded_term.osc_title.as_deref(), Some("“niri-term”"));
+        assert_eq!(bounded_term.osc_title.as_deref(), Some("“wls-term”"));
         let bounded_clip = bounded_term.take_pending_clipboard();
         assert_eq!(bounded_clip, raw_term.take_pending_clipboard());
         assert_eq!(bounded_clip.as_deref(), Some("hello world"));

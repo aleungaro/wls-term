@@ -1976,7 +1976,7 @@ fn queries_kitty_keyboard_modify_other_keys_sync_epoch_and_sgr58() {
     term.pending_reply.clear();
 
     // 3) CSI > q / CSI > 0 q (XTVERSION)
-    let expected_xtv = format!("\x1bP>|niri-term {}\x1b\\", env!("CARGO_PKG_VERSION"));
+    let expected_xtv = format!("\x1bP>|wls-term {}\x1b\\", env!("CARGO_PKG_VERSION"));
     parser.advance(&mut term, b"\x1b[>q");
     assert_eq!(String::from_utf8_lossy(&term.pending_reply), expected_xtv);
     term.pending_reply.clear();

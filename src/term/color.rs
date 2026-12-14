@@ -13,7 +13,7 @@ pub const CURSOR_COLOR_DARK: Rgb = Rgb(0x31, 0x32, 0x44);
 pub const TOPBAR_BG: Rgb = Rgb(0x11, 0x11, 0x1b);
 /// Subtle 1px divider below the top bar.
 pub const TOPBAR_BORDER: Rgb = Rgb(0x31, 0x32, 0x44);
-/// Top bar text color when idle at the shell (`"niri-term"`).
+/// Top bar text color when idle at the shell (`"wls-term"`).
 pub const TOPBAR_TEXT_IDLE: Rgb = Rgb(0xa6, 0xad, 0xc8);
 /// Top bar text color when a foreground command is running (e.g. `"nvim"`).
 pub const TOPBAR_TEXT_ACTIVE: Rgb = Rgb(0x89, 0xb4, 0xfa);

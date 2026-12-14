@@ -1,8 +1,8 @@
-# niri-term
+# wls-term
 
-A clean, minimal, native Wayland terminal emulator written in Rust, tailored for **niri** (`wl_shm` CPU rendering + `smithay-client-toolkit` + `calloop` + `vte` + `ttf-parser` + `memchr` — 6 direct crates, zero new transitive crates, zero GPU/GTK/FreeType dependencies).
+**Wayland Simple Term** — a clean, minimal, native Wayland terminal emulator written in Rust (`wl_shm` CPU rendering + `smithay-client-toolkit` + `calloop` + `vte` + `ttf-parser` + `memchr` — 6 direct crates, zero new transitive crates, zero GPU/GTK/FreeType dependencies).
 
-## Features (v1.13.2)
+## Features (v1.14.0)
 
 - **Fractional Scaling, Startup `TIOCSWINSZ` Pixel Sync & Opaque Surface Hint:** Native `wp_fractional_scale_v1` + `wp_viewporter` support (with clean integer-scale fallback when absent), cached `viewport.set_destination` / `set_buffer_scale` requests, early cold-start `window.commit()` overlapped with font/PTY startup, skipped pre-configure `update_grid_geometry()` on HiDPI scale events (avoiding redundant startup `SIGWINCH`), guaranteed first-configure `TIOCSWINSZ` pixel-size sync (`ws_xpixel`/`ws_ypixel`), and `wl_surface.set_opaque_region` so the compositor skips alpha blending beneath the terminal window.
 - **Native Wayland Clipboard, Primary Selection, Triple-Click & Clickable URLs:** Click-and-drag, double-click word selection, and triple-click full logical-line selection (across soft-wrapped rows) auto-publish to primary selection (`zwp_primary_selection_v1`) for middle-click paste (with clipboard fallback when unavailable), `Ctrl + Shift + C` / `Ctrl + Shift + V` over `wl_data_device`, unwrapped soft-wrap copy across live and scrollback lines, bracketed-paste (`?2004h`) escape-injection sanitization, sparse `OSC 8` hyperlinks & plain-text `http(s)://` URL detection (`Ctrl + Hover` underline + `Shape::Pointer` cursor, `Ctrl + Click` safe launch via `xdg-open` with strict scheme/character validation, rate limiting, concurrency cap, and `0.0`-idle-wakeup child reaping), and compositor-side `CursorShapeManager` (`Text` I-beam over the grid, `Pointer` over hovered URLs, `Default` arrow over the top bar or mouse-reporting TUIs) with idle pointer-motion fast paths.
@@ -21,7 +21,7 @@ A clean, minimal, native Wayland terminal emulator written in Rust, tailored for
 src/
 ├── main.rs              # Entry point & calloop event loop wiring
 ├── cli.rs               # CLI options (-c, -b, -s, -D, -t, --app-id/--class, --no-topbar, --no-osc52, -e/--, -h, -V)
-├── config.rs            # Zero-dependency ~/.config/niri-term/config parser (palette, cursor, topbar, osc52, ~/)
+├── config.rs            # Zero-dependency ~/.config/wls-term/config parser (palette, cursor, topbar, osc52, ~/)
 ├── clipboard.rs         # Selection coordinates, word bounds & paste sanitization
 ├── input.rs             # Keyboard shortcuts, Kitty CSI u / modifyOtherKeys & key/mouse-to-ANSI translation
 ├── pty.rs               # POSIX PTY lifecycle, pre-fork working dir & foreground process detection
@@ -50,18 +50,18 @@ src/
     └── handlers.rs         # smithay-client-toolkit protocol trait implementations
 
 extra/
-├── niri-term.1          # Man page (section 1)
-├── niri-term.desktop    # Freedesktop desktop entry
-├── niri-term.svg        # Application icon
+├── wls-term.1           # Man page (section 1)
+├── wls-term.desktop     # Freedesktop desktop entry
+├── wls-term.svg         # Application icon
 └── PKGBUILD             # Arch Linux package build script
 ```
 
-## Configuration (`~/.config/niri-term/config`)
+## Configuration (`~/.config/wls-term/config`)
 
-Loaded from `$XDG_CONFIG_HOME/niri-term/config` or `~/.config/niri-term/config` (override with `-c` / `--config <PATH>`). All settings are optional, leading `~/` is expanded in `font` paths, and CLI flags always override config values:
+Loaded from `$XDG_CONFIG_HOME/wls-term/config` or `~/.config/wls-term/config` (override with `-c` / `--config <PATH>`). All settings are optional, leading `~/` is expanded in `font` paths, and CLI flags always override config values:
 
 ```ini
-# ~/.config/niri-term/config
+# ~/.config/wls-term/config
 background = #181825
 foreground = #cdd6f4
 
@@ -96,28 +96,28 @@ scrollback = 3000             # 0..=100000
 padding = 8                   # 0..=64 logical px
 ```
 
-## Build, Run & `niri` Integration
+## Build, Run & Compositor Integration
 
 ```sh
 cargo build --release
-./target/release/niri-term --help
-./target/release/niri-term --bg dracula --scrollback 5000
-./target/release/niri-term -c ~/.config/niri-term/config
-./target/release/niri-term -D ~/Projects/niri-term -t "Dev Shell" --app-id niri-term-dev
-./target/release/niri-term --no-topbar --app-id niri-term-float -e htop -d 10
-./target/release/niri-term -- nvim README.md
+./target/release/wls-term --help
+./target/release/wls-term --bg dracula --scrollback 5000
+./target/release/wls-term -c ~/.config/wls-term/config
+./target/release/wls-term -D ~/Projects/wls-term -t "Dev Shell" --app-id wls-term-dev
+./target/release/wls-term --no-topbar --app-id wls-term-float -e htop -d 10
+./target/release/wls-term -- nvim README.md
 ```
 
 Example `~/.config/niri/config.kdl` snippet:
 
 ```kdl
 binds {
-    Mod+T { spawn "niri-term"; }
-    Mod+Shift+T { spawn "niri-term" "--no-topbar" "--app-id" "niri-term-float" "-D" "~/Projects" "-e" "btop"; }
+    Mod+T { spawn "wls-term"; }
+    Mod+Shift+T { spawn "wls-term" "--no-topbar" "--app-id" "wls-term-float" "-D" "~/Projects" "-e" "btop"; }
 }
 
 window-rule {
-    match app-id=r#"^niri-term-float$"#
+    match app-id=r#"^wls-term-float$"#
     open-floating true
     default-column-width { proportion 0.6; }
     default-window-height { proportion 0.65; }
@@ -138,11 +138,11 @@ window-rule {
 - `Shift + Up` / `Shift + Down`: Scroll up / down 3 lines in history (forwarded as CSI-modified keys on alternate screen or when a TUI enables Kitty keyboard / `modifyOtherKeys`)
 - `Shift + Home` / `Shift + End`: Jump to oldest history line / live bottom (forwarded as CSI-modified keys on alternate screen or when a TUI enables Kitty keyboard / `modifyOtherKeys`)
 - `Ctrl + Shift + =` / `Ctrl + Shift + -` / `Ctrl + Shift + 0`: Zoom in / out / reset font size
-- `NIRI_TERM_FONT=/path/to/font.ttf`: Override primary monospace font
+- `WLS_TERM_FONT=/path/to/font.ttf`: Override primary monospace font
 
 ### Arch Linux Package (`PKGBUILD`)
 
-Install `niri-term` (binary, `.desktop` entry, icon, man page, and license) via `extra/PKGBUILD`:
+Install `wls-term` (binary, `.desktop` entry, icon, man page, and license) via `extra/PKGBUILD`:
 
 ```sh
 cd extra

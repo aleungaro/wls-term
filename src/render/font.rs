@@ -779,7 +779,7 @@ fn is_fallback_font_path(path: &str) -> bool {
 }
 
 fn load_primary_font(config_font_path: Option<&str>) -> Result<(MappedFont, bool), String> {
-    if let Ok(custom) = env::var("NIRI_TERM_FONT") {
+    if let Ok(custom) = env::var("WLS_TERM_FONT") {
         if let Some(mapped) = MappedFont::open(&custom) {
             return Ok((mapped, is_fallback_font_path(&custom)));
         }

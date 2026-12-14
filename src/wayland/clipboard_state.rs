@@ -323,7 +323,7 @@ impl WaylandClipboard {
         }
     }
 
-    /// Returns owned text directly if `niri-term` holds the regular clipboard, or starts a single
+    /// Returns owned text directly if `wls-term` holds the regular clipboard, or starts a single
     /// bounded non-blocking `ReadPipe` transfer with a 5s timeout from the external owner.
     pub fn request_paste(
         &mut self,

@@ -299,9 +299,9 @@ mod tests {
 
     #[test]
     fn finds_word_boundaries_for_paths_and_identifiers() {
-        let row: Vec<char> = "ls ~/Projects/niri-term/src --all".chars().collect();
+        let row: Vec<char> = "ls ~/Projects/wls-term/src --all".chars().collect();
         let (l, r) = word_bounds_at(&row, 10);
         let word: String = row[l..=r].iter().collect();
-        assert_eq!(word, "~/Projects/niri-term/src");
+        assert_eq!(word, "~/Projects/wls-term/src");
     }
 }

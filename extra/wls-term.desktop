@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=wls-term
+GenericName=Terminal
+Comment=Wayland Simple Term — minimal, lightweight native Wayland terminal emulator
+Exec=wls-term
+Icon=wls-term
+StartupWMClass=wls-term
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;commandline;cmd;wayland;

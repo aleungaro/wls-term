@@ -135,7 +135,7 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let path = std::env::temp_dir().join(format!(
-            "niri-term-font-mmap-test-{}-{nanos}.ttf",
+            "wls-term-font-mmap-test-{}-{nanos}.ttf",
             std::process::id()
         ));
         let payload = b"synthetic-user-writable-font-payload-bytes";

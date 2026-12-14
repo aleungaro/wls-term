@@ -103,14 +103,14 @@ jobs:
 
           bash -n extra/PKGBUILD
 
-          GROFF_WARNINGS="$(groff -man -Tutf8 -ww -z extra/niri-term.1 2>&1)"
+          GROFF_WARNINGS="$(groff -man -Tutf8 -ww -z extra/wls-term.1 2>&1)"
           if [[ -n "$GROFF_WARNINGS" ]]; then
             echo "Manpage groff warnings:" >&2
             echo "$GROFF_WARNINGS" >&2
             exit 1
           fi
 
-          desktop-file-validate extra/niri-term.desktop
+          desktop-file-validate extra/wls-term.desktop
 
           cargo test --locked
 
@@ -123,8 +123,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ACTUAL_VERSION="$(./target/release/niri-term --version)"
-          EXPECTED_VERSION="niri-term ${CARGO_VERSION}"
+          ACTUAL_VERSION="$(./target/release/wls-term --version)"
+          EXPECTED_VERSION="wls-term ${CARGO_VERSION}"
           if [[ "$ACTUAL_VERSION" != "$EXPECTED_VERSION" ]]; then
             echo "Binary version mismatch: got '${ACTUAL_VERSION}', expected '${EXPECTED_VERSION}'" >&2
             exit 1
@@ -138,21 +138,21 @@ jobs:
           rm -rf dist
           mkdir -p dist
 
-          BIN_ARTIFACT="niri-term-${TAG}-linux-x86_64"
-          TAR_ARTIFACT="niri-term-${TAG}-linux-x86_64.tar.gz"
+          BIN_ARTIFACT="wls-term-${TAG}-linux-x86_64"
+          TAR_ARTIFACT="wls-term-${TAG}-linux-x86_64.tar.gz"
           STAGE_ROOT="$(mktemp -d)"
           trap 'rm -rf "$STAGE_ROOT"' EXIT
-          STAGE_DIR="${STAGE_ROOT}/niri-term-${TAG}"
+          STAGE_DIR="${STAGE_ROOT}/wls-term-${TAG}"
 
-          install -Dm755 target/release/niri-term "dist/${BIN_ARTIFACT}"
-          install -Dm755 target/release/niri-term "${STAGE_DIR}/niri-term"
-          install -Dm644 extra/niri-term.desktop "${STAGE_DIR}/extra/niri-term.desktop"
-          install -Dm644 extra/niri-term.svg "${STAGE_DIR}/extra/niri-term.svg"
-          install -Dm644 extra/niri-term.1 "${STAGE_DIR}/extra/niri-term.1"
+          install -Dm755 target/release/wls-term "dist/${BIN_ARTIFACT}"
+          install -Dm755 target/release/wls-term "${STAGE_DIR}/wls-term"
+          install -Dm644 extra/wls-term.desktop "${STAGE_DIR}/extra/wls-term.desktop"
+          install -Dm644 extra/wls-term.svg "${STAGE_DIR}/extra/wls-term.svg"
+          install -Dm644 extra/wls-term.1 "${STAGE_DIR}/extra/wls-term.1"
           install -Dm644 LICENSE "${STAGE_DIR}/LICENSE"
           install -Dm644 README.md "${STAGE_DIR}/README.md"
 
-          tar -C "${STAGE_ROOT}" -czf "dist/${TAR_ARTIFACT}" "niri-term-${TAG}"
+          tar -C "${STAGE_ROOT}" -czf "dist/${TAR_ARTIFACT}" "wls-term-${TAG}"
 
           (
             cd dist
@@ -170,8 +170,8 @@ jobs:
           set -euo pipefail
           gh release create "${TAG}" \
             --verify-tag \
-            --title "niri-term ${TAG}" \
+            --title "wls-term ${TAG}" \
             --generate-notes \
-            "dist/niri-term-${TAG}-linux-x86_64" \
-            "dist/niri-term-${TAG}-linux-x86_64.tar.gz" \
+            "dist/wls-term-${TAG}-linux-x86_64" \
+            "dist/wls-term-${TAG}-linux-x86_64.tar.gz" \
             "dist/SHA256SUMS.txt"

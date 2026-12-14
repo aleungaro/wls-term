@@ -580,7 +580,7 @@ where
     }
     vars.push(c"TERM=xterm-256color".to_owned());
     vars.push(c"COLORTERM=truecolor".to_owned());
-    vars.push(c"TERM_PROGRAM=niri-term".to_owned());
+    vars.push(c"TERM_PROGRAM=wls-term".to_owned());
     if let Ok(ver) = CString::new(concat!("TERM_PROGRAM_VERSION=", env!("CARGO_PKG_VERSION"))) {
         vars.push(ver);
     }
@@ -797,8 +797,8 @@ mod tests {
     fn formats_cwd_with_tilde_and_boundary_safety() {
         assert_eq!(format_display_cwd("/home/ungaro", Some("/home/ungaro")), "~");
         assert_eq!(
-            format_display_cwd("/home/ungaro/Projects/niri-term", Some("/home/ungaro")),
-            "~/Projects/niri-term"
+            format_display_cwd("/home/ungaro/Projects/wls-term", Some("/home/ungaro")),
+            "~/Projects/wls-term"
         );
         // Must not strip prefix when directory name merely starts with home string.
         assert_eq!(
@@ -882,7 +882,7 @@ mod tests {
         assert!(entries.contains(&"PATH=/usr/bin"));
         assert!(entries.contains(&"TERM=xterm-256color"));
         assert!(entries.contains(&"COLORTERM=truecolor"));
-        assert!(entries.contains(&"TERM_PROGRAM=niri-term"));
+        assert!(entries.contains(&"TERM_PROGRAM=wls-term"));
         assert!(
             entries.contains(&concat!("TERM_PROGRAM_VERSION=", env!("CARGO_PKG_VERSION")))
         );
@@ -918,7 +918,7 @@ mod tests {
         let err = Pty::spawn_with_options(
             Some("/bin/sh"),
             &["-c", "pwd"],
-            Some("/nonexistent/niri-term-missing-dir"),
+            Some("/nonexistent/wls-term-missing-dir"),
             80,
             24,
         )

@@ -1,10 +1,10 @@
 # Maintainer: ungaro <aleungaro@gmail.com>
-pkgname=niri-term
-pkgver=1.13.2
+pkgname=wls-term
+pkgver=1.14.0
 pkgrel=1
-pkgdesc='Minimal, lightweight native Wayland terminal emulator tailored for niri'
+pkgdesc='Wayland Simple Term — minimal, lightweight native Wayland terminal emulator'
 arch=('x86_64' 'aarch64')
-url='https://github.com/aleungaro/niri-term'
+url='https://github.com/aleungaro/wls-term'
 license=('MIT')
 depends=('libxkbcommon' 'glibc' 'libgcc' 'hicolor-icon-theme')
 makedepends=('cargo')
@@ -20,7 +20,7 @@ optdepends=(
 )
 options=(!lto)
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('bd17ae7dc8ad644efbfbd7af6dc740fb806d87b1f3d28900b37a66e0dbabe183')
+sha256sums=('SKIP')
 
 prepare() {
   cd "$pkgname-$pkgver" || return
@@ -40,7 +40,7 @@ check() {
   cd "$pkgname-$pkgver" || return
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
-  unset NIRI_TERM_FONT
+  unset WLS_TERM_FONT
   cargo test --frozen
 }
 

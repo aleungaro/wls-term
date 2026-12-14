@@ -157,18 +157,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "niri-term"
-version = "1.13.2"
-dependencies = [
- "libc",
- "memchr",
- "memmap2",
- "smithay-client-toolkit",
- "ttf-parser",
- "vte",
-]
-
-[[package]]
 name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -475,6 +463,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link",
+]
+
+[[package]]
+name = "wls-term"
+version = "1.14.0"
+dependencies = [
+ "libc",
+ "memchr",
+ "memmap2",
+ "smithay-client-toolkit",
+ "ttf-parser",
+ "vte",
 ]
 
 [[package]]

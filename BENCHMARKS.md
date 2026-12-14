@@ -1,6 +1,6 @@
-# niri-term v1.13.2 Performance Benchmarks
+# wls-term v1.14.0 Performance Benchmarks
 
-Comprehensive, reproducible release performance measurements for **`niri-term` `v1.13.2`**, measured directly inside a standalone compiled `--release` binary (identical production compiler flags, zero `libtest` harness overhead), including same-clock **`v1.13.1 → v1.13.2`** A/B comparisons, **`OSC 8` hyperlink streaming**, and the full **`v1.9.1 → v1.13.2`** progression.
+Comprehensive, reproducible release performance measurements for **`wls-term` (Wayland Simple Term) `v1.14.0`** (measured on the identical `v1.13.2` engine baseline inside a standalone compiled `--release` binary with identical production compiler flags and zero `libtest` harness overhead), including same-clock **`v1.13.1 → v1.13.2`** A/B comparisons, **`OSC 8` hyperlink streaming**, and the full **`v1.9.1 → v1.13.2`** progression.
 
 ---
 
@@ -8,7 +8,7 @@ Comprehensive, reproducible release performance measurements for **`niri-term` `
 
 | Property | Value |
 | :--- | :--- |
-| **Version** | `niri-term v1.13.2` |
+| **Version** | `wls-term v1.14.0` (`v1.13.2` engine baseline) |
 | **CPU** | Intel(R) Core(TM) i7-9750H @ 2.60 GHz (6 cores / 12 threads, 0.80–4.50 GHz) |
 | **Architecture** | `x86_64` |
 | **Kernel** | `Linux 7.3.4-arch1-Watanare-DHH-Is-A-Fascist-T2-2-t2` |
@@ -33,7 +33,7 @@ Comprehensive, reproducible release performance measurements for **`niri-term` `
 
 | Build Variant | File Size | `size` `.text` | `size` `.data` | `size` `.bss` | `.eh_frame` + `.eh_frame_hdr` | Notes |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| **Standard `--release`** (`target/release/niri-term`) | **`1,456,952 B`** (`1.39 MiB`) | `1,396,036 B` (`1.33 MiB`) | `57,664 B` (`56.3 KiB`) | `2,520 B` (`2.5 KiB`) | `76,096 B` + `13,396 B` (`87.4 KiB`) | Exact ELF `.text` code section: `1,128,768 B` (`1.08 MiB`, **`-3,856 B`** vs `v1.13.1`); `.rodata`: `87,966 B`; `.data.rel.ro`: `53,336 B` (**`-3,776 B` / `-3.7 KiB` / `-0.26%`** file size vs `v1.13.1`) |
+| **Standard `--release`** (`target/release/wls-term`) | **`1,456,952 B`** (`1.39 MiB`) | `1,396,036 B` (`1.33 MiB`) | `57,664 B` (`56.3 KiB`) | `2,520 B` (`2.5 KiB`) | `76,096 B` + `13,396 B` (`87.4 KiB`) | Exact ELF `.text` code section: `1,128,768 B` (`1.08 MiB`, **`-3,856 B`** vs `v1.13.1`); `.rodata`: `87,966 B`; `.data.rel.ro`: `53,336 B` (**`-3,776 B` / `-3.7 KiB` / `-0.26%`** file size vs `v1.13.1`) |
 
 ### Release LTO Codegen Highlights (`v1.13.1 → v1.13.2`)
 
@@ -56,7 +56,7 @@ Comprehensive, reproducible release performance measurements for **`niri-term` `
 
 | Benchmark | Runs | Median | Min | Notes |
 | :--- | :---: | ---: | ---: | :--- |
-| **`./target/release/niri-term --version` (exec wall-clock)** | 20 (2 warmup) | **`1.05 ms`** (`1,050.75 µs`) | **`0.98 ms`** (`984.54 µs`) | Full kernel `fork`/`exec`, dynamic linker (`3` `DT_NEEDED` libs, no `libm.so.6`), CLI parse, stdout write, exit (`1.05–1.14 ms` across runs; `-4.5%` vs `v1.13.1`'s `1.10 ms`) |
+| **`./target/release/wls-term --version` (exec wall-clock)** | 20 (2 warmup) | **`1.05 ms`** (`1,050.75 µs`) | **`0.98 ms`** (`984.54 µs`) | Full kernel `fork`/`exec`, dynamic linker (`3` `DT_NEEDED` libs, no `libm.so.6`), CLI parse, stdout write, exit (`1.05–1.14 ms` across runs; `-4.5%` vs `v1.13.1`'s `1.10 ms`) |
 | **`FontRenderer::with_font(15.0, None)`** | 10 | **`0.19 ms`** (`189.38 µs`) | **`0.14 ms`** (`142.00 µs`) | Font discovery + `2.81 MiB` `MesloLGSNerdFontMono-Regular.ttf` load + `ttf-parser::Face::parse` + metric calculation (measured under user-namespace `Owned` read fallback; `165.94 µs` in same-clock A/B) |
 | **`Terminal::with_config(120, 40, ..., 3_000)`** | 100 (5 warmup) | **`5.99 µs`** (`0.006 ms`) | **`5.85 µs`** (`0.006 ms`) | `4,800 × 12 B` live grid (`57.6 KiB`) + inline tab stops + packed `Pen::eff_cell` + lazy `Option<Box<HyperlinkStore>>` & `Option<Box<SavedScreen>>` (`0` `HashMap` RNG syscalls; `5.99–6.15 µs` across runs, **`-2.6%`** vs `v1.13.1`) |
 
@@ -115,7 +115,7 @@ Measured on `btrfs` (`Pss_Shmem = 0 KiB` across all states) with `/usr/share/fon
 | State | `RSS` | `PSS` | `Pss_Anon` | `Pss_File` | Delta vs Fresh (`PSS` / `Pss_Anon`) | Notes |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
 | **Fresh `120×40` (warm ASCII glyphs, `Owned` font copy)** | `6,196 KiB` (`6.05 MiB`) | **`4,296 KiB`** (`4.20 MiB`) | **`3,144 KiB`** (`3.07 MiB`) | `1,152 KiB` (`1.13 MiB`) | — | `3,144 KiB` `Pss_Anon` = `2,876 KiB` owned `MesloLGS` copy + **`268 KiB`** terminal grid (`57.6 KiB`), 95 warm ASCII glyphs, and runtime heap (`PSS` **`-47 KiB`** / `Pss_Anon` **`-4 KiB`** / `Pss_File` **`-43 KiB`** vs `v1.13.1`; `0 B` `OSC 8` heap allocs until first link) |
-| **Fresh `120×40` (host `uid 0` `mmap` font)** | `~3.1–3.4 MiB` | **`~1.4 MiB`** | **`~268 KiB`** (`~228 KiB` cold) | shared OS page cache | `-2,876 KiB` `Pss_Anon` | On a normal host session, `MesloLGSNerdFontMono-Regular.ttf` is `MAP_PRIVATE` `PROT_READ` (`0 KiB` `Pss_Anon`, shared across all `niri-term` windows) |
+| **Fresh `120×40` (host `uid 0` `mmap` font)** | `~3.1–3.4 MiB` | **`~1.4 MiB`** | **`~268 KiB`** (`~228 KiB` cold) | shared OS page cache | `-2,876 KiB` `Pss_Anon` | On a normal host session, `MesloLGSNerdFontMono-Regular.ttf` is `MAP_PRIVATE` `PROT_READ` (`0 KiB` `Pss_Anon`, shared across all `wls-term` windows) |
 | **Full `3,000`-line scrollback (worst-case `120` non-space cols/line)** | `10,516 KiB` (`10.27 MiB`) | `8,616 KiB` (`8.41 MiB`) | `7,464 KiB` (`7.29 MiB`) | `1,152 KiB` (`1.13 MiB`) | **`+4,320 KiB` / `+4,320 KiB`** (`+4.22 MiB`) | Matches exact theoretical worst case `3,000 × 120 × 12 B = 4,320,000 B` (`4,218.75 KiB`) + `VecDeque`/`Box<[Cell]>` metadata; real-world lines with trailing spaces trimmed use less (~`3.0 MiB`) |
 | **After `CSI 3 J` (`scrollback.shrink_to_fit()`)** | `6,372 KiB` (`6.22 MiB`) | `4,472 KiB` (`4.37 MiB`) | `3,320 KiB` (`3.24 MiB`) | `1,152 KiB` (`1.13 MiB`) | **`-4,144 KiB` / `-4,144 KiB` reclaimed** | Verified `scrollback.len() == 0` and `scrollback.capacity() == 0`; **`95.9%`** of scrollback anonymous pages immediately returned to the OS |
 | **Wayland `wl_shm` surface pool** | `+W × H × 4 B` | `+W × H × 4 B` | `+W × H × 4 B` | `0` | Lazy on first `configure` | Persistent 2-slot double-buffered `SlotPool` ring with buffer-age dirty union (`+1.69 MiB`/slot at `820×540` `Argb8888`, hard `256 MiB` `MAX_SHM_POOL_BYTES` cap, `2.5×` shrink hysteresis) |
