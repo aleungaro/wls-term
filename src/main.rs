@@ -221,6 +221,7 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         pointer_seat: None,
         focused: false,
         modifiers: Modifiers::default(),
+        composer: input::DeadKeyComposer::load_default(),
         loop_handle,
         font,
         term,

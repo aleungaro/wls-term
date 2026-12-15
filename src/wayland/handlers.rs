@@ -323,6 +323,7 @@ impl KeyboardHandler for App {
             }
             self.focused = false;
             self.modifiers = Modifiers::default();
+            self.composer.reset();
             let prev_close = self.pointer_state.close_button_state();
             self.pointer_state.cancel_drag();
             self.refresh_hovered_url();

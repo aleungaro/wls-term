@@ -1,4 +1,280 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers};
+
+/// Result of feeding a keypress into the dead-key / `~/.XCompose` composer.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ComposeResult {
+    Consumed,
+    Composed(String),
+    PassThrough,
+}
+
+/// Pure-Rust dead-key and `~/.XCompose` composer for US-International / Latin layouts.
+pub(crate) struct DeadKeyComposer {
+    pending: Option<Keysym>,
+    overrides: HashMap<(u32, u32), String>,
+}
+
+impl DeadKeyComposer {
+    pub(crate) fn load_default() -> Self {
+        let mut overrides = HashMap::new();
+        if let Some(path) = std::env::var_os("XCOMPOSEFILE")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| Path::new(&h).join(".XCompose"))
+            })
+        {
+            if let Ok(bytes) = fs::read(&path) {
+                let capped = if bytes.len() > 65_536 {
+                    &bytes[..65_536]
+                } else {
+                    &bytes[..]
+                };
+                if let Ok(text) = std::str::from_utf8(capped) {
+                    overrides = Self::parse_xcompose(text);
+                }
+            }
+        }
+        Self {
+            pending: None,
+            overrides,
+        }
+    }
+
+    pub(crate) fn parse_xcompose(text: &str) -> HashMap<(u32, u32), String> {
+        let mut map = HashMap::new();
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with("include ") {
+                continue;
+            }
+            let Some((lhs, rhs)) = line.split_once(':') else {
+                continue;
+            };
+            let mut syms = [0u32; 2];
+            let mut count = 0usize;
+            let mut rest = lhs;
+            while let Some(start) = rest.find('<') {
+                let after = &rest[start + 1..];
+                let Some(end) = after.find('>') else {
+                    count = 99;
+                    break;
+                };
+                let name = after[..end].trim();
+                let Some(ks) = parse_xcompose_keysym(name) else {
+                    count = 99;
+                    break;
+                };
+                if count >= 2 {
+                    count = 99;
+                    break;
+                }
+                syms[count] = ks.raw();
+                count += 1;
+                rest = &after[end + 1..];
+            }
+            if count != 2 {
+                continue;
+            }
+            if let Some(out) = parse_xcompose_quoted(rhs.trim_start()) {
+                if !out.is_empty() {
+                    map.insert((syms[0], syms[1]), out);
+                    if map.len() >= 1024 {
+                        break;
+                    }
+                }
+            }
+        }
+        map
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.pending = None;
+    }
+
+    pub(crate) fn feed(&mut self, keysym: Keysym, modifiers: Modifiers) -> ComposeResult {
+        if modifiers.ctrl || modifiers.alt || modifiers.logo {
+            self.pending = None;
+            return ComposeResult::PassThrough;
+        }
+        if is_modifier_keysym(keysym) {
+            return ComposeResult::PassThrough;
+        }
+        if let Some(dead) = self.pending.take() {
+            if let Some(out) = self.overrides.get(&(dead.raw(), keysym.raw())) {
+                return ComposeResult::Composed(out.clone());
+            }
+            if let Some(ch) = builtin_dead_compose(dead, keysym) {
+                return ComposeResult::Composed(ch.to_string());
+            }
+            if is_dead_key(keysym) {
+                self.pending = Some(keysym);
+                return ComposeResult::Consumed;
+            }
+            return ComposeResult::PassThrough;
+        }
+        if is_dead_key(keysym) {
+            self.pending = Some(keysym);
+            return ComposeResult::Consumed;
+        }
+        ComposeResult::PassThrough
+    }
+}
+
+fn is_dead_key(keysym: Keysym) -> bool {
+    matches!(
+        keysym,
+        Keysym::dead_acute
+            | Keysym::dead_grave
+            | Keysym::dead_circumflex
+            | Keysym::dead_tilde
+            | Keysym::dead_diaeresis
+            | Keysym::dead_cedilla
+    )
+}
+
+fn is_modifier_keysym(keysym: Keysym) -> bool {
+    matches!(
+        keysym,
+        Keysym::Shift_L
+            | Keysym::Shift_R
+            | Keysym::Control_L
+            | Keysym::Control_R
+            | Keysym::Alt_L
+            | Keysym::Alt_R
+            | Keysym::Super_L
+            | Keysym::Super_R
+            | Keysym::Meta_L
+            | Keysym::Meta_R
+            | Keysym::ISO_Level3_Shift
+            | Keysym::Caps_Lock
+    )
+}
+
+fn parse_xcompose_keysym(name: &str) -> Option<Keysym> {
+    match name {
+        "dead_acute" => Some(Keysym::dead_acute),
+        "dead_grave" => Some(Keysym::dead_grave),
+        "dead_circumflex" => Some(Keysym::dead_circumflex),
+        "dead_tilde" => Some(Keysym::dead_tilde),
+        "dead_diaeresis" => Some(Keysym::dead_diaeresis),
+        "dead_cedilla" => Some(Keysym::dead_cedilla),
+        "space" => Some(Keysym::space),
+        "apostrophe" => Some(Keysym::apostrophe),
+        "quotedbl" => Some(Keysym::quotedbl),
+        "asciitilde" => Some(Keysym::asciitilde),
+        "asciicircum" => Some(Keysym::asciicircum),
+        "grave" => Some(Keysym::grave),
+        "comma" => Some(Keysym::comma),
+        _ => {
+            let mut chars = name.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                if ch.is_ascii_graphic() {
+                    return Some(Keysym::from(ch as u32));
+                }
+            }
+            None
+        }
+    }
+}
+
+fn parse_xcompose_quoted(rhs: &str) -> Option<String> {
+    let inner = rhs.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => {
+                let esc = chars.next()?;
+                out.push(esc);
+            }
+            _ => out.push(c),
+        }
+    }
+    None
+}
+
+fn builtin_dead_compose(dead: Keysym, base: Keysym) -> Option<char> {
+    match (dead, base.raw()) {
+        (Keysym::dead_acute, 0x0020) | (Keysym::dead_acute, 0x0027) => Some('\''),
+        (Keysym::dead_acute, _) if base == Keysym::dead_acute => Some('\''),
+        (Keysym::dead_acute, 0x0061) => Some('á'),
+        (Keysym::dead_acute, 0x0041) => Some('Á'),
+        (Keysym::dead_acute, 0x0065) => Some('é'),
+        (Keysym::dead_acute, 0x0045) => Some('É'),
+        (Keysym::dead_acute, 0x0069) => Some('í'),
+        (Keysym::dead_acute, 0x0049) => Some('Í'),
+        (Keysym::dead_acute, 0x006f) => Some('ó'),
+        (Keysym::dead_acute, 0x004f) => Some('Ó'),
+        (Keysym::dead_acute, 0x0075) => Some('ú'),
+        (Keysym::dead_acute, 0x0055) => Some('Ú'),
+        (Keysym::dead_acute, 0x0079) => Some('ý'),
+        (Keysym::dead_acute, 0x0059) => Some('Ý'),
+        (Keysym::dead_acute, 0x0063) => Some('ć'),
+        (Keysym::dead_acute, 0x0043) => Some('Ć'),
+
+        (Keysym::dead_grave, 0x0020) | (Keysym::dead_grave, 0x0060) => Some('`'),
+        (Keysym::dead_grave, _) if base == Keysym::dead_grave => Some('`'),
+        (Keysym::dead_grave, 0x0061) => Some('à'),
+        (Keysym::dead_grave, 0x0041) => Some('À'),
+        (Keysym::dead_grave, 0x0065) => Some('è'),
+        (Keysym::dead_grave, 0x0045) => Some('È'),
+        (Keysym::dead_grave, 0x0069) => Some('ì'),
+        (Keysym::dead_grave, 0x0049) => Some('Ì'),
+        (Keysym::dead_grave, 0x006f) => Some('ò'),
+        (Keysym::dead_grave, 0x004f) => Some('Ò'),
+        (Keysym::dead_grave, 0x0075) => Some('ù'),
+        (Keysym::dead_grave, 0x0055) => Some('Ù'),
+
+        (Keysym::dead_circumflex, 0x0020) | (Keysym::dead_circumflex, 0x005e) => Some('^'),
+        (Keysym::dead_circumflex, _) if base == Keysym::dead_circumflex => Some('^'),
+        (Keysym::dead_circumflex, 0x0061) => Some('â'),
+        (Keysym::dead_circumflex, 0x0041) => Some('Â'),
+        (Keysym::dead_circumflex, 0x0065) => Some('ê'),
+        (Keysym::dead_circumflex, 0x0045) => Some('Ê'),
+        (Keysym::dead_circumflex, 0x0069) => Some('î'),
+        (Keysym::dead_circumflex, 0x0049) => Some('Î'),
+        (Keysym::dead_circumflex, 0x006f) => Some('ô'),
+        (Keysym::dead_circumflex, 0x004f) => Some('Ô'),
+        (Keysym::dead_circumflex, 0x0075) => Some('û'),
+        (Keysym::dead_circumflex, 0x0055) => Some('Û'),
+
+        (Keysym::dead_tilde, 0x0020) | (Keysym::dead_tilde, 0x007e) => Some('~'),
+        (Keysym::dead_tilde, _) if base == Keysym::dead_tilde => Some('~'),
+        (Keysym::dead_tilde, 0x0061) => Some('ã'),
+        (Keysym::dead_tilde, 0x0041) => Some('Ã'),
+        (Keysym::dead_tilde, 0x006f) => Some('õ'),
+        (Keysym::dead_tilde, 0x004f) => Some('Õ'),
+        (Keysym::dead_tilde, 0x006e) => Some('ñ'),
+        (Keysym::dead_tilde, 0x004e) => Some('Ñ'),
+
+        (Keysym::dead_diaeresis, 0x0020) | (Keysym::dead_diaeresis, 0x0022) => Some('"'),
+        (Keysym::dead_diaeresis, _) if base == Keysym::dead_diaeresis => Some('"'),
+        (Keysym::dead_diaeresis, 0x0061) => Some('ä'),
+        (Keysym::dead_diaeresis, 0x0041) => Some('Ä'),
+        (Keysym::dead_diaeresis, 0x0065) => Some('ë'),
+        (Keysym::dead_diaeresis, 0x0045) => Some('Ë'),
+        (Keysym::dead_diaeresis, 0x0069) => Some('ï'),
+        (Keysym::dead_diaeresis, 0x0049) => Some('Ï'),
+        (Keysym::dead_diaeresis, 0x006f) => Some('ö'),
+        (Keysym::dead_diaeresis, 0x004f) => Some('Ö'),
+        (Keysym::dead_diaeresis, 0x0075) => Some('ü'),
+        (Keysym::dead_diaeresis, 0x0055) => Some('Ü'),
+        (Keysym::dead_diaeresis, 0x0079) => Some('ÿ'),
+        (Keysym::dead_diaeresis, 0x0059) => Some('Ÿ'),
+
+        (Keysym::dead_cedilla, 0x0063) => Some('ç'),
+        (Keysym::dead_cedilla, 0x0043) => Some('Ç'),
+        _ => None,
+    }
+}
 
 /// High-level action resulting from a Wayland keyboard press or repeat event.
 #[derive(Debug, PartialEq)]
@@ -1135,5 +1411,74 @@ mod tests {
                 KeyAction::ScrollPages(-1)
             );
         }
+    }
+
+    #[test]
+    fn dead_key_and_xcompose_support() {
+        let xcompose = "
+include \"%S/en_US.UTF-8/Compose\"
+# Portuguese c-cedilla
+<dead_acute> <c> : \"ç\" ccedilla
+<dead_acute> <C> : \"Ç\" Ccedilla
+";
+        let mut composer = DeadKeyComposer {
+            pending: None,
+            overrides: DeadKeyComposer::parse_xcompose(xcompose),
+        };
+        let none = Modifiers::default();
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+
+        // '+c -> ç (via ~/.XCompose override)
+        assert_eq!(
+            composer.feed(Keysym::dead_acute, none),
+            ComposeResult::Consumed
+        );
+        assert_eq!(
+            composer.feed(Keysym::c, none),
+            ComposeResult::Composed("ç".to_string())
+        );
+
+        // '+Shift+C -> Ç (modifier keypress preserves pending dead key)
+        assert_eq!(
+            composer.feed(Keysym::dead_acute, none),
+            ComposeResult::Consumed
+        );
+        assert_eq!(
+            composer.feed(Keysym::Shift_L, shift),
+            ComposeResult::PassThrough
+        );
+        assert_eq!(
+            composer.feed(Keysym::C, shift),
+            ComposeResult::Composed("Ç".to_string())
+        );
+
+        // ~+a -> ã, '+a -> á, '+space -> '
+        assert_eq!(
+            composer.feed(Keysym::dead_tilde, none),
+            ComposeResult::Consumed
+        );
+        assert_eq!(
+            composer.feed(Keysym::a, none),
+            ComposeResult::Composed("ã".to_string())
+        );
+        assert_eq!(
+            composer.feed(Keysym::dead_acute, none),
+            ComposeResult::Consumed
+        );
+        assert_eq!(
+            composer.feed(Keysym::a, none),
+            ComposeResult::Composed("á".to_string())
+        );
+        assert_eq!(
+            composer.feed(Keysym::dead_acute, none),
+            ComposeResult::Consumed
+        );
+        assert_eq!(
+            composer.feed(Keysym::space, none),
+            ComposeResult::Composed("'".to_string())
+        );
     }
 }

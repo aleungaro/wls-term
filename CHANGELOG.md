@@ -2,6 +2,9 @@
 
 Notable highlights for each release of **wls-term** (formerly `niri-term`).
 
+## v1.14.1 (2026-12-15)
+- **Dead-Key & `~/.XCompose` Composition Support:** Added pure-Rust `DeadKeyComposer` supporting US-International / Latin dead keys (`dead_acute`, `dead_grave`, `dead_circumflex`, `dead_tilde`, `dead_diaeresis`, `dead_cedilla`) and user `$XCOMPOSEFILE` / `~/.XCompose` overrides (e.g., `' + c` → `ç` / `' + C` → `Ç` for Portuguese).
+
 ## v1.14.0 (2026-12-14)
 - **Rebranded to `wls-term` (Wayland Simple Term):** Clean-break rename across binary, Wayland `app_id`, `~/.config/wls-term/config`, `WLS_TERM_FONT`, `TERM_PROGRAM`, `XTVERSION`, Arch `PKGBUILD`, desktop entry, man page, and CI/Release workflows.
 - **Supply-Chain & CI Polish:** Updated `pin-project-lite` off yanked release, added `deny.toml` (`cargo-deny`) and `shellcheck` checks in CI.

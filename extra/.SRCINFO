@@ -1,6 +1,6 @@
 pkgbase = wls-term
 	pkgdesc = Wayland Simple Term — minimal, lightweight native Wayland terminal emulator
-	pkgver = 1.14.0
+	pkgver = 1.14.1
 	pkgrel = 1
 	url = https://github.com/aleungaro/wls-term
 	arch = x86_64
@@ -20,7 +20,7 @@ pkgbase = wls-term
 	optdepends = fontconfig: automatic monospace font lookup via fc-match
 	optdepends = xdg-utils: open clicked URLs with Ctrl+Click
 	options = !lto
-	source = wls-term-1.14.0.tar.gz::https://github.com/aleungaro/wls-term/archive/refs/tags/v1.14.0.tar.gz
-	sha256sums = 4a94d51ca975397b758a1275b60ce751a6d44abf4bbd173922f23fe9657b0c17
+	source = wls-term-1.14.1.tar.gz::https://github.com/aleungaro/wls-term/archive/refs/tags/v1.14.1.tar.gz
+	sha256sums = SKIP
 
 pkgname = wls-term

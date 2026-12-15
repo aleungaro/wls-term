@@ -47,7 +47,8 @@ use smithay_client_toolkit::{
 
 use crate::clipboard::format_paste_payload;
 use crate::input::{
-    KeyAction, encode_alt_scroll_key, encode_mouse_wheel_with_mods, translate_key,
+    ComposeResult, DeadKeyComposer, KeyAction, encode_alt_scroll_key,
+    encode_mouse_wheel_with_mods, translate_key,
 };
 use crate::pty::{Pty, sanitize_label};
 use crate::render::{
@@ -524,6 +525,7 @@ pub struct App {
     pub(crate) pointer_seat: Option<wl_seat::WlSeat>,
     pub(crate) focused: bool,
     pub(crate) modifiers: Modifiers,
+    pub(crate) composer: DeadKeyComposer,
     pub(crate) loop_handle: LoopHandle<'static, App>,
 
     pub(crate) font: FontRenderer,
@@ -1089,8 +1091,20 @@ impl App {
     }
 
     pub(crate) fn handle_key_input(&mut self, event: KeyEvent) {
+        let mut composed_event: Option<KeyEvent> = None;
+        match self.composer.feed(event.keysym, self.modifiers) {
+            ComposeResult::Consumed => return,
+            ComposeResult::Composed(text) => {
+                let mut ev = event.clone();
+                ev.utf8 = Some(text);
+                composed_event = Some(ev);
+            }
+            ComposeResult::PassThrough => {}
+        }
+        let active_event = composed_event.as_ref().unwrap_or(&event);
+
         match translate_key(
-            &event,
+            active_event,
             self.modifiers,
             self.term.app_cursor_keys,
             self.term.is_alt_screen(),
