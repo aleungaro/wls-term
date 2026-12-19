@@ -2,6 +2,9 @@
 
 Notable highlights for each release of **wls-term** (formerly `niri-term`).
 
+## v1.15.1 (2026-12-19)
+- **Phase 3 Release Checksum Automation:** Updated `.github/workflows/release.yml` to compute the real tag-tarball SHA-256 checksum and attach an AUR-ready `PKGBUILD` to GitHub Releases.
+
 ## v1.15.0 (2026-12-19)
 - **Phase 2 Performance & Cross-Distro Polish:**
   - Replaced `format!("/proc/{pid}/...")` heap allocations in `read_display_cwd()` and `read_session_comm()` with zero-alloc stack buffer formatting (`format_proc_path()`).
