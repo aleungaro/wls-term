@@ -1,6 +1,6 @@
 [package]
 name = "wls-term"
-version = "1.14.1"
+version = "1.15.0"
 edition = "2024"
 description = "Wayland Simple Term — minimal, lightweight native Wayland terminal emulator"
 license = "MIT"

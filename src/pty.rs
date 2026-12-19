@@ -437,7 +437,9 @@ impl Pty {
     }
 
     fn read_display_cwd(&self, pid: libc::pid_t) -> Option<String> {
-        let path = fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+        let mut buf = [0u8; 48];
+        let proc_cwd = format_proc_path(&mut buf, pid, b"/cwd")?;
+        let path = fs::read_link(proc_cwd).ok()?;
         let raw = path.to_string_lossy();
         let formatted = format_display_cwd(&raw, self.home_dir.as_deref());
         if formatted.is_empty() {
@@ -633,12 +635,40 @@ fn classify_session_comm(
 
 /// Reads `comm` for `pid` only if it belongs to both `expected_pgrp` and `expected_sid`
 /// (prevents PID-reuse spoofing and avoids falling back to `/proc` scan on empty `comm`).
+fn format_proc_path<'a>(buf: &'a mut [u8; 48], pid: libc::pid_t, suffix: &[u8]) -> Option<&'a str> {
+    if pid <= 0 {
+        return None;
+    }
+    let mut n = pid as u32;
+    let mut digits = [0u8; 16];
+    let mut dlen = 0usize;
+    while n > 0 {
+        digits[dlen] = b'0' + (n % 10) as u8;
+        n /= 10;
+        dlen += 1;
+    }
+    let total = 6 + dlen + suffix.len();
+    if total > buf.len() {
+        return None;
+    }
+    buf[..6].copy_from_slice(b"/proc/");
+    for i in 0..dlen {
+        buf[6 + i] = digits[dlen - 1 - i];
+    }
+    buf[6 + dlen..total].copy_from_slice(suffix);
+    std::str::from_utf8(&buf[..total]).ok()
+}
+
 fn read_session_comm(
     pid: libc::pid_t,
     expected_pgrp: libc::pid_t,
     expected_sid: libc::pid_t,
 ) -> SessionComm {
-    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+    let mut buf = [0u8; 48];
+    let Some(proc_stat) = format_proc_path(&mut buf, pid, b"/stat") else {
+        return SessionComm::NotFound;
+    };
+    let Ok(stat) = fs::read_to_string(proc_stat) else {
         return SessionComm::NotFound;
     };
     classify_session_comm(&stat, expected_pgrp, expected_sid)

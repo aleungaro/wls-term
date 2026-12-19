@@ -25,6 +25,13 @@ const HASHMAP_ENTRY_OVERHEAD_BYTES: usize = 64;
 const ASCII_FIRST: usize = 0x20;
 const ASCII_COUNT: usize = 95; // Printable ASCII 0x20..=0x7E
 const FALLBACK_FONT_PATH: &str = "/usr/share/fonts/noto/NotoSansMono-Regular.ttf";
+const FALLBACK_FONT_PATHS: &[&str] = &[
+    FALLBACK_FONT_PATH,
+    "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+];
 const FC_MATCH_PATHS: &[&str] = &[
     "/usr/bin/fc-match",
     "/usr/local/bin/fc-match",
@@ -705,8 +712,9 @@ fn ensure_fallback_face<'a, 'b>(
 ) -> Option<&'b Face<'a>> {
     if slot.is_none() {
         let mapped = fallback.get_or_init(|| {
-            MappedFont::open(FALLBACK_FONT_PATH)
-                .filter(|m| Face::parse(m.as_bytes(), 0).is_ok())
+            FALLBACK_FONT_PATHS.iter().find_map(|path| {
+                MappedFont::open(path).filter(|m| Face::parse(m.as_bytes(), 0).is_ok())
+            })
         });
         if let Some(fb_mapped) = mapped {
             *slot = Face::parse(fb_mapped.as_bytes(), 0).ok();
@@ -775,7 +783,8 @@ fn rasterize_with_face<'a>(
 }
 
 fn is_fallback_font_path(path: &str) -> bool {
-    Path::new(path) == Path::new(FALLBACK_FONT_PATH)
+    let p = Path::new(path);
+    FALLBACK_FONT_PATHS.iter().any(|fb| p == Path::new(fb))
 }
 
 fn load_primary_font(config_font_path: Option<&str>) -> Result<(MappedFont, bool), String> {
@@ -1443,7 +1452,8 @@ mod tests {
     #[test]
     fn fallback_font_path_detection_skips_duplicate_open() {
         assert!(is_fallback_font_path(FALLBACK_FONT_PATH));
-        assert!(!is_fallback_font_path("/usr/share/fonts/TTF/DejaVuSansMono.ttf"));
+        assert!(is_fallback_font_path("/usr/share/fonts/TTF/DejaVuSansMono.ttf"));
+        assert!(!is_fallback_font_path("/usr/share/fonts/TTF/CustomFont.ttf"));
 
         if Path::new(FALLBACK_FONT_PATH).is_file() {
             let renderer = FontRenderer::with_font(15.0, Some(FALLBACK_FONT_PATH))

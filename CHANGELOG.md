@@ -2,6 +2,11 @@
 
 Notable highlights for each release of **wls-term** (formerly `niri-term`).
 
+## v1.15.0 (2026-12-19)
+- **Phase 2 Performance & Cross-Distro Polish:**
+  - Replaced `format!("/proc/{pid}/...")` heap allocations in `read_display_cwd()` and `read_session_comm()` with zero-alloc stack buffer formatting (`format_proc_path()`).
+  - Added multi-distro fallback font paths (`FALLBACK_FONT_PATHS` covering Arch, Debian/Ubuntu, Fedora, and Alpine) in `src/render/font.rs`.
+
 ## v1.14.1 (2026-12-15)
 - **Dead-Key & `~/.XCompose` Composition Support:** Added pure-Rust `DeadKeyComposer` supporting US-International / Latin dead keys (`dead_acute`, `dead_grave`, `dead_circumflex`, `dead_tilde`, `dead_diaeresis`, `dead_cedilla`) and user `$XCOMPOSEFILE` / `~/.XCompose` overrides (e.g., `' + c` → `ç` / `' + C` → `Ç` for Portuguese).
 
