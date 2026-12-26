@@ -61,7 +61,7 @@ pub fn run_bench(mem_only: bool) -> Result<(), String> {
         for _ in 0..2 {
             let mut t = Terminal::with_config(120, 40, DEFAULT_FG, DEFAULT_BG, 3_000);
             feed_chunks(&mut parser, &mut t, &payload);
-            black_box(t.scrollback_len());
+            black_box((t.cursor_x, t.cursor_y));
         }
         let mut samples = Vec::with_capacity(7);
         for _ in 0..7 {
@@ -69,7 +69,7 @@ pub fn run_bench(mem_only: bool) -> Result<(), String> {
             let t0 = Instant::now();
             feed_chunks(&mut parser, &mut t, &payload);
             samples.push(t0.elapsed());
-            black_box(t.scrollback_len());
+            black_box((t.cursor_x, t.cursor_y));
         }
         let (med, min) = median_min(&mut samples);
         let mb_s = (payload.len() as f64 / 1e6) / med.as_secs_f64();
@@ -89,7 +89,7 @@ pub fn run_bench(mem_only: bool) -> Result<(), String> {
         for _ in 0..2 {
             let mut t = Terminal::with_config(120, 40, DEFAULT_FG, DEFAULT_BG, 3_000);
             feed_chunks(&mut parser, &mut t, &payload);
-            black_box(t.scrollback_len());
+            black_box((t.cursor_x, t.cursor_y));
         }
         let mut samples = Vec::with_capacity(7);
         for _ in 0..7 {
@@ -97,7 +97,7 @@ pub fn run_bench(mem_only: bool) -> Result<(), String> {
             let t0 = Instant::now();
             feed_chunks(&mut parser, &mut t, &payload);
             samples.push(t0.elapsed());
-            black_box(t.scrollback_len());
+            black_box((t.cursor_x, t.cursor_y));
         }
         let (med, min) = median_min(&mut samples);
         let mb_s = (payload.len() as f64 / 1e6) / med.as_secs_f64();
@@ -264,6 +264,6 @@ fn run_mem_bench() -> Result<(), String> {
 
     parser.advance(&mut term, b"\x1b[3J");
     print_smaps("after_csi_3j_shrink");
-    black_box(term.scrollback_len());
+    black_box((term.cursor_x, term.cursor_y));
     Ok(())
 }
