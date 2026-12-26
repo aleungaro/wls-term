@@ -683,13 +683,16 @@ impl PointerHandler for App {
 impl DataDeviceHandler for App {
     fn enter(
         &mut self,
-        _: &Connection,
+        conn: &Connection,
         _: &QueueHandle<Self>,
         _: &WlDataDevice,
         _: f64,
         _: f64,
-        _: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
     ) {
+        if self.window.wl_surface() == surface {
+            self.clipboard.handle_dnd_enter(conn);
+        }
     }
 
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
@@ -698,7 +701,9 @@ impl DataDeviceHandler for App {
 
     fn selection(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
 
-    fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
+    fn drop_performed(&mut self, conn: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {
+        self.clipboard.handle_dnd_drop(conn, &self.loop_handle);
+    }
 }
 
 impl DataOfferHandler for App {

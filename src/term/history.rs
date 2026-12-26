@@ -7,7 +7,7 @@ use crate::url::{DetectedUrl, detect_url_in_line, validate_http_url};
 use super::{
     CELL_STRIKETHROUGH, CELL_UNDERCURL, CELL_UNDERLINE, CELL_WIDE_SPACER, CELL_WRAP, Cell,
     HyperlinkSpan, HyperlinkStore, MAX_HYPERLINK_SPANS, MAX_HYPERLINKS, MAX_SCROLLBACK_CELLS,
-    Terminal,
+    SearchMatch, Terminal,
 };
 
 /// Maximum soft-wrapped rows traversed in each direction during plain-text/OSC 8 URL lookup.
@@ -456,6 +456,96 @@ impl Terminal {
         }
     }
 
+    /// Performs a bounded case-insensitive search across scrollback and live grid rows.
+    /// Returns matches in top-to-bottom, left-to-right order (capped at `max_matches`).
+    pub fn search_text(&self, query: &str, max_matches: usize) -> Vec<SearchMatch> {
+        if query.is_empty() || max_matches == 0 {
+            return Vec::new();
+        }
+        let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let needle_len = needle.len();
+        let total_rows = self.scrollback.len() + self.rows;
+        let mut matches = Vec::new();
+        let mut row_chars: Vec<(char, usize, usize)> = Vec::new();
+
+        for abs_row in 0..total_rows {
+            let Some(cells) = self.abs_row_cells(abs_row) else {
+                continue;
+            };
+            if cells.is_empty() {
+                continue;
+            }
+            row_chars.clear();
+            for (col, cell) in cells.iter().enumerate() {
+                if cell.is_wide_spacer() {
+                    continue;
+                }
+                let end_col = if cell.is_wide() {
+                    (col + 1).min(cells.len().saturating_sub(1))
+                } else {
+                    col
+                };
+                for lc in cell.ch.to_lowercase() {
+                    row_chars.push((lc, col, end_col));
+                }
+            }
+            if row_chars.len() < needle_len {
+                continue;
+            }
+            let mut idx = 0usize;
+            while idx + needle_len <= row_chars.len() {
+                let mut matched = true;
+                for k in 0..needle_len {
+                    if row_chars[idx + k].0 != needle[k] {
+                        matched = false;
+                        break;
+                    }
+                }
+                if matched {
+                    matches.push(SearchMatch {
+                        abs_row,
+                        start_col: row_chars[idx].1,
+                        end_col: row_chars[idx + needle_len - 1].2,
+                    });
+                    if matches.len() >= max_matches {
+                        return matches;
+                    }
+                    idx += needle_len;
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        matches
+    }
+
+    /// Scrolls `display_offset` so `abs_row` is centered (or visible) in the viewport.
+    /// Returns `true` if `display_offset` changed.
+    pub fn scroll_to_abs_row(&mut self, abs_row: usize) -> bool {
+        if self.is_alt_screen() || self.rows == 0 {
+            return false;
+        }
+        let hist_len = self.scrollback.len();
+        let top_abs = self.screen_to_abs_row(0);
+        let bot_abs = top_abs + self.rows - 1;
+        if abs_row >= top_abs && abs_row <= bot_abs {
+            return false;
+        }
+        let half = self.rows / 2;
+        let desired_top = abs_row.saturating_sub(half);
+        let next_offset = hist_len.saturating_sub(desired_top).min(hist_len);
+        if next_offset != self.display_offset {
+            self.display_offset = next_offset;
+            self.mark_all_dirty();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Pushes a live grid row (`0..rows`) into the compact scrollback ring buffer, trimming
     /// trailing blank cells so sparse terminal output uses minimal heap memory.
     pub(crate) fn push_grid_row_to_scrollback(&mut self, grid_row: usize) {
@@ -480,6 +570,51 @@ impl Terminal {
             .rposition(|c| c.ch != ' ' || c.bg != default_bg || (c.flags & keep_flags) != 0)
             .map_or(0, |idx| idx + 1);
 
+        let reused = self.evict_scrollback_for_len(trimmed_len, max_cells);
+        let compact = if let Some(mut buf) = reused {
+            buf.copy_from_slice(&self.cells[row_off..row_off + trimmed_len]);
+            buf
+        } else {
+            Box::from(&self.cells[row_off..row_off + trimmed_len])
+        };
+
+        self.scrollback.push_back(compact);
+        self.scrollback_cells = self.scrollback_cells.saturating_add(trimmed_len);
+
+        if self.display_offset > 0 {
+            self.display_offset = (self.display_offset + 1).min(self.scrollback.len());
+        }
+    }
+
+    pub(crate) fn push_slice_to_scrollback(&mut self, row: &[Cell], max_cells: usize) {
+        if self.max_scrollback == 0 {
+            return;
+        }
+        let default_bg = self.default_bg;
+        let keep_flags =
+            CELL_WRAP | CELL_WIDE_SPACER | CELL_UNDERLINE | CELL_UNDERCURL | CELL_STRIKETHROUGH;
+        let trimmed_len = row
+            .iter()
+            .rposition(|c| c.ch != ' ' || c.bg != default_bg || (c.flags & keep_flags) != 0)
+            .map_or(0, |idx| idx + 1);
+
+        let reused = self.evict_scrollback_for_len(trimmed_len, max_cells);
+        let compact = if let Some(mut buf) = reused {
+            buf.copy_from_slice(&row[..trimmed_len]);
+            buf
+        } else {
+            Box::from(&row[..trimmed_len])
+        };
+
+        self.scrollback.push_back(compact);
+        self.scrollback_cells = self.scrollback_cells.saturating_add(trimmed_len);
+
+        if self.display_offset > 0 {
+            self.display_offset = (self.display_offset + 1).min(self.scrollback.len());
+        }
+    }
+
+    fn evict_scrollback_for_len(&mut self, trimmed_len: usize, max_cells: usize) -> Option<Box<[Cell]>> {
         let mut reused: Option<Box<[Cell]>> = None;
         let mut evicted_rows = 0usize;
         while !self.scrollback.is_empty()
@@ -498,20 +633,7 @@ impl Terminal {
         if evicted_rows > 0 {
             self.advance_evicted_rows(evicted_rows);
         }
-
-        let compact = if let Some(mut buf) = reused {
-            buf.copy_from_slice(&self.cells[row_off..row_off + trimmed_len]);
-            buf
-        } else {
-            Box::from(&self.cells[row_off..row_off + trimmed_len])
-        };
-
-        self.scrollback.push_back(compact);
-        self.scrollback_cells = self.scrollback_cells.saturating_add(trimmed_len);
-
-        if self.display_offset > 0 {
-            self.display_offset = (self.display_offset + 1).min(self.scrollback.len());
-        }
+        reused
     }
 
     #[inline(always)]

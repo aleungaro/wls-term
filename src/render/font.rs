@@ -16,7 +16,7 @@ use crate::term::color::Rgb;
 
 use super::canvas::{Canvas, fast_div255};
 use super::font_mmap::MappedFont;
-use super::raster::{RasterizedGlyph, empty_glyph, rasterize_glyph};
+use super::raster::{RasterizedGlyph, empty_glyph, rasterize_glyph_with_scratch};
 
 /// Strict 2 MiB ceiling across the 2-generation (`hot` + `cold`) non-ASCII/UI glyph cache.
 const MAX_CACHE_BYTES: usize = 2 * 1024 * 1024;
@@ -69,6 +69,7 @@ pub struct GlyphBatch<'a> {
     hot_bytes: &'a mut usize,
     cold_bytes: &'a mut usize,
     max_cache_bytes: usize,
+    raster_scratch: &'a mut Vec<f32>,
 }
 
 impl<'a> GlyphBatch<'a> {
@@ -204,6 +205,7 @@ impl<'a> GlyphBatch<'a> {
             &mut self.fallback_face,
             ch,
             self.px,
+            self.raster_scratch,
         ));
     }
 
@@ -228,10 +230,11 @@ impl<'a> GlyphBatch<'a> {
         let fallback = self.fallback;
         let fallback_face = &mut self.fallback_face;
         let px = self.px;
+        let raster_scratch = &mut *self.raster_scratch;
         let _ = bold_slot.get_or_insert_with(|| {
             let base = base_slot.get_or_insert_with(|| {
                 let face = ensure_primary_face(primary_face, primary_bytes);
-                rasterize_with_face(face, fallback, fallback_face, ch, px)
+                rasterize_with_face(face, fallback, fallback_face, ch, px, raster_scratch)
             });
             dilate_glyph_horizontal(base, dx)
         });
@@ -256,6 +259,7 @@ impl<'a> GlyphBatch<'a> {
                 &mut self.fallback_face,
                 ch,
                 px,
+                self.raster_scratch,
             )
         };
         insert_hot(
@@ -290,6 +294,7 @@ pub struct FontRenderer {
     hot_bytes: usize,
     cold_bytes: usize,
     max_cache_bytes: usize,
+    raster_scratch: Vec<f32>,
 }
 
 impl FontRenderer {
@@ -330,6 +335,7 @@ impl FontRenderer {
             hot_bytes: 0,
             cold_bytes: 0,
             max_cache_bytes: MAX_CACHE_BYTES,
+            raster_scratch: Vec::new(),
         })
     }
 
@@ -375,6 +381,7 @@ impl FontRenderer {
             hot_bytes: &mut self.hot_bytes,
             cold_bytes: &mut self.cold_bytes,
             max_cache_bytes: self.max_cache_bytes,
+            raster_scratch: &mut self.raster_scratch,
         }
     }
 
@@ -417,7 +424,14 @@ impl FontRenderer {
             } else {
                 let primary = Face::parse(self.primary.as_bytes(), 0).ok();
                 let mut fb_face = None;
-                rasterize_with_face(primary.as_ref(), &self.fallback, &mut fb_face, ch, px)
+                rasterize_with_face(
+                    primary.as_ref(),
+                    &self.fallback,
+                    &mut fb_face,
+                    ch,
+                    px,
+                    &mut self.raster_scratch,
+                )
             };
             insert_hot(
                 &mut self.hot_cache,
@@ -763,21 +777,22 @@ fn rasterize_with_face<'a>(
     fallback_face: &mut Option<Face<'a>>,
     ch: char,
     px: f32,
+    scratch: &mut Vec<f32>,
 ) -> RasterizedGlyph {
     if let Some(face) = primary {
         if let Some(gid) = face.glyph_index(ch) {
-            return rasterize_glyph(face, gid, px);
+            return rasterize_glyph_with_scratch(face, gid, px, scratch);
         }
     }
 
     if let Some(fb_face) = ensure_fallback_face(fallback_face, fallback) {
         if let Some(gid) = fb_face.glyph_index(ch) {
-            return rasterize_glyph(fb_face, gid, px);
+            return rasterize_glyph_with_scratch(fb_face, gid, px, scratch);
         }
     }
 
     if let Some(face) = primary {
-        return rasterize_glyph(face, GlyphId(0), px);
+        return rasterize_glyph_with_scratch(face, GlyphId(0), px, scratch);
     }
 
     empty_glyph()

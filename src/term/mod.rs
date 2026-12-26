@@ -13,6 +13,15 @@ use crate::clipboard::Selection;
 use color::{ANSI_16, DEFAULT_BG, DEFAULT_FG, Rgb};
 
 pub use parser::BoundedVteParser;
+pub(crate) use ansi::percent_decode_uri_path;
+
+/// Single case-insensitive search match span in absolute `(scrollback + live)` coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchMatch {
+    pub abs_row: usize,
+    pub start_col: usize,
+    pub end_col: usize,
+}
 
 /// Hard upper bounds on terminal grid dimensions to bound cell allocation size.
 pub const MAX_COLS: usize = 1024;
@@ -450,6 +459,7 @@ pub struct Terminal {
     pub insert_mode: bool,
     pub grapheme_clustering: bool,
     pub osc_title: Option<String>,
+    pub(crate) osc_cwd: Option<Box<String>>,
     pub pending_reply: Vec<u8>,
     pub pending_clipboard: Option<String>,
     pub osc52_enabled: bool,
@@ -469,6 +479,7 @@ pub struct Terminal {
     pub(crate) grid_op_budget: usize,
     pub(crate) clean_reset: bool,
     pub(crate) osc_title_dirty: bool,
+    pub(crate) osc_cwd_dirty: bool,
     pub(crate) pen: Pen,
     pub(crate) charset_g0: Charset,
     pub(crate) charset_g1: Charset,
@@ -488,7 +499,7 @@ pub struct Terminal {
     dirty_rows: [u64; 4],
     all_dirty: bool,
     alt_screen: Option<Box<SavedScreen>>,
-    alt_cells_cache: Option<Vec<Cell>>,
+    alt_cells_cache: Option<Box<Vec<Cell>>>,
     alt_cache_preserved: bool,
 }
 
@@ -553,6 +564,7 @@ impl Terminal {
             insert_mode: false,
             grapheme_clustering: true,
             osc_title: None,
+            osc_cwd: None,
             pending_reply: Vec::new(),
             pending_clipboard: None,
             osc52_enabled: false,
@@ -569,6 +581,7 @@ impl Terminal {
             grid_op_budget: DEFAULT_GRID_OP_BUDGET,
             clean_reset: false,
             osc_title_dirty: false,
+            osc_cwd_dirty: false,
             pen: init_pen,
             charset_g0: Charset::Ascii,
             charset_g1: Charset::Ascii,
@@ -743,6 +756,77 @@ impl Terminal {
         self.osc52_enabled = enabled;
     }
 
+    /// Updates default foreground/background colors in place (e.g., on `SIGUSR1` config reload),
+    /// recoloring existing default-fg / default-bg cells on the live grid, alt buffer, and scrollback.
+    pub fn set_default_colors(&mut self, default_fg: Rgb, default_bg: Rgb) {
+        if self.default_fg == default_fg && self.default_bg == default_bg {
+            return;
+        }
+        self.default_fg = default_fg;
+        self.default_bg = default_bg;
+        for cell in &mut self.cells {
+            if (cell.flags & CELL_DEFAULT_FG) != 0 {
+                cell.fg = default_fg;
+            }
+            if (cell.flags & CELL_DEFAULT_BG) != 0 {
+                cell.bg = default_bg;
+            }
+        }
+        for row in &mut self.scrollback {
+            for cell in row.iter_mut() {
+                if (cell.flags & CELL_DEFAULT_FG) != 0 {
+                    cell.fg = default_fg;
+                }
+                if (cell.flags & CELL_DEFAULT_BG) != 0 {
+                    cell.bg = default_bg;
+                }
+            }
+        }
+        self.pen
+            .refresh_effective(self.default_fg, self.default_bg, &self.palette);
+        self.saved_cursor
+            .pen
+            .refresh_effective(self.default_fg, self.default_bg, &self.palette);
+        if let Some(ref mut saved) = self.alt_screen {
+            for cell in &mut saved.cells {
+                if (cell.flags & CELL_DEFAULT_FG) != 0 {
+                    cell.fg = default_fg;
+                }
+                if (cell.flags & CELL_DEFAULT_BG) != 0 {
+                    cell.bg = default_bg;
+                }
+            }
+            saved
+                .pen
+                .refresh_effective(self.default_fg, self.default_bg, &self.palette);
+            saved
+                .saved_cursor
+                .pen
+                .refresh_effective(self.default_fg, self.default_bg, &self.palette);
+        }
+        self.mark_all_dirty();
+    }
+
+    /// Updates the maximum scrollback line cap (e.g., on `SIGUSR1` config reload),
+    /// evicting oldest excess lines if the cap decreased.
+    pub fn set_max_scrollback(&mut self, max_scrollback: usize) {
+        let clamped = max_scrollback.min(MAX_SCROLLBACK_LINES);
+        self.max_scrollback = clamped;
+        let mut evicted = 0usize;
+        while self.scrollback.len() > clamped {
+            if let Some(old) = self.scrollback.pop_front() {
+                self.scrollback_cells = self.scrollback_cells.saturating_sub(old.len());
+                evicted += 1;
+            }
+        }
+        if evicted > 0 {
+            self.advance_evicted_rows(evicted);
+            self.selection = None;
+            self.display_offset = self.display_offset.min(self.scrollback.len());
+            self.mark_all_dirty();
+        }
+    }
+
     pub fn reset_read_budget(&mut self) {
         self.rep_budget = DEFAULT_REP_BUDGET;
         self.grid_op_budget = DEFAULT_GRID_OP_BUDGET;
@@ -768,6 +852,17 @@ impl Terminal {
         if self.osc_title_dirty {
             self.osc_title_dirty = false;
             Some(self.osc_title.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Returns `Some(Some(path))` on valid `OSC 7` `file://` URI, `Some(None)` on empty `OSC 7`
+    /// or `ESC c` reset, and `None` when the OSC 7 working directory has not changed.
+    pub fn take_osc_cwd_update(&mut self) -> Option<Option<String>> {
+        if self.osc_cwd_dirty {
+            self.osc_cwd_dirty = false;
+            Some(self.osc_cwd.as_deref().cloned())
         } else {
             None
         }
@@ -812,6 +907,8 @@ impl Terminal {
         self.grapheme_clustering = true;
         self.osc_title = None;
         self.osc_title_dirty = true;
+        self.osc_cwd = None;
+        self.osc_cwd_dirty = true;
         self.pending_reply.clear();
         self.pending_clipboard = None;
         self.bell_rung = false;
@@ -1100,7 +1197,10 @@ impl Terminal {
         }
     }
 
-    /// Resizes the 2D grid while preserving scrolled-off top rows into scrollback.
+    /// Resizes the 2D grid. On the primary screen when the column count changes, soft-wrapped
+    /// lines (`CELL_WRAP`) are unwrapped and re-wrapped to `new_cols` while preserving cursor
+    /// position and pushing top overflow rows into scrollback. Alt-screen and height-only
+    /// resizes use direct row/column clipping so full-screen TUIs remain intact.
     pub fn resize(&mut self, new_cols: usize, new_rows: usize) {
         let new_cols = new_cols.clamp(2, MAX_COLS);
         let new_rows = new_rows.clamp(1, MAX_ROWS);
@@ -1114,6 +1214,12 @@ impl Terminal {
         let old_cols = self.cols;
         let old_rows = self.rows;
         let empty = Cell::empty(self.default_fg, self.default_bg);
+
+        if !self.is_alt_screen() && new_cols != old_cols {
+            self.resize_reflow_primary(new_cols, new_rows, cell_count, empty);
+            return;
+        }
+
         let row_offset = if self.cursor_y >= new_rows {
             self.cursor_y + 1 - new_rows
         } else {
@@ -1232,6 +1338,275 @@ impl Terminal {
             self.sync_hyperlink_max_cell_key();
         }
 
+        self.clean_reset = false;
+        self.mark_all_dirty();
+    }
+
+    fn resize_reflow_primary(
+        &mut self,
+        new_cols: usize,
+        new_rows: usize,
+        cell_count: usize,
+        empty: Cell,
+    ) {
+        let old_cols = self.cols;
+        let old_rows = self.rows;
+        let default_bg = self.default_bg;
+        let keep_flags =
+            CELL_WRAP | CELL_WIDE_SPACER | CELL_UNDERLINE | CELL_UNDERCURL | CELL_STRIKETHROUGH;
+
+        // Clear live-grid OSC 8 spans before reflowing coordinates so hyperlink spans never
+        // dangle or point at shifted columns.
+        if self.hyperlink_store.is_some() {
+            let mono_live_start = self.abs_to_mono_row(self.scrollback.len());
+            let active = self.active_hyperlink;
+            if let Some(ref mut store) = self.hyperlink_store {
+                for r in 0..old_rows {
+                    let _ = store.clear_range(
+                        active,
+                        mono_live_start.saturating_add(r as u64),
+                        0,
+                        old_cols.saturating_sub(1),
+                        None,
+                    );
+                }
+            }
+            self.sync_hyperlink_max_cell_key();
+        }
+
+        let row_used_len = |row: &[Cell]| -> usize {
+            row.iter()
+                .rposition(|c| c.ch != ' ' || c.bg != default_bg || (c.flags & keep_flags) != 0)
+                .map_or(0, |idx| idx + 1)
+        };
+
+        let mut last_content_row = self.cursor_y.min(old_rows.saturating_sub(1));
+        for r in (last_content_row + 1..old_rows).rev() {
+            if row_used_len(self.row_cells(r)) > 0 {
+                last_content_row = r;
+                break;
+            }
+        }
+        let content_rows = last_content_row + 1;
+
+        let cur_x = self.cursor_x.min(old_cols.saturating_sub(1));
+        let cur_y = self.cursor_y.min(old_rows.saturating_sub(1));
+        let saved_x = self.saved_cursor.x.min(old_cols.saturating_sub(1));
+        let saved_y = self.saved_cursor.y.min(old_rows.saturating_sub(1));
+
+        let mut reflowed_rows: Vec<Vec<Cell>> = Vec::with_capacity(content_rows);
+        let mut new_cur = (0usize, 0usize);
+        let mut new_saved = (0usize, 0usize);
+        let mut cur_mapped = false;
+        let mut saved_mapped = false;
+
+        let mut r = 0usize;
+        while r < content_rows {
+            // Collect one logical line spanning r..=end_r across CELL_WRAP continuations.
+            let mut end_r = r;
+            while end_r + 1 < content_rows && self.row_cells(end_r)[old_cols - 1].is_wrapped() {
+                end_r += 1;
+            }
+
+            let mut logical: Vec<Cell> = Vec::with_capacity((end_r - r + 1) * old_cols);
+            let mut cur_logical_idx: Option<(usize, usize)> = None;
+            let mut saved_logical_idx: Option<(usize, usize)> = None;
+
+            for phys_r in r..=end_r {
+                let src = self.row_cells(phys_r);
+                let is_last = phys_r == end_r;
+                let base_idx = logical.len();
+
+                let mut take_len = if !is_last {
+                    // Strip trailing wrap-padding spacer (`CELL_WIDE_SPACER | CELL_WRAP` not
+                    // preceded by a `CELL_WIDE` lead cell).
+                    if old_cols > 0
+                        && src[old_cols - 1].is_wide_spacer()
+                        && (old_cols < 2 || !src[old_cols - 2].is_wide())
+                    {
+                        old_cols - 1
+                    } else {
+                        old_cols
+                    }
+                } else {
+                    row_used_len(src)
+                };
+
+                // Do not end a slice on an orphaned wide lead without its spacer.
+                if take_len > 0 && take_len < old_cols && src[take_len - 1].is_wide() {
+                    take_len += 1;
+                }
+
+                if phys_r == cur_y {
+                    let clamped = cur_x.min(take_len);
+                    let trailing = cur_x.saturating_sub(take_len);
+                    cur_logical_idx = Some((base_idx + clamped, trailing));
+                }
+                if phys_r == saved_y {
+                    let clamped = saved_x.min(take_len);
+                    let trailing = saved_x.saturating_sub(take_len);
+                    saved_logical_idx = Some((base_idx + clamped, trailing));
+                }
+
+                for &cell in &src[..take_len] {
+                    let mut c = cell;
+                    c.flags &= !CELL_WRAP;
+                    logical.push(c);
+                }
+            }
+
+            // Re-wrap logical line into physical rows of width `new_cols`.
+            if logical.is_empty() {
+                let row_idx = reflowed_rows.len();
+                if let Some((_, trailing)) = cur_logical_idx {
+                    new_cur = (row_idx, trailing.min(new_cols - 1));
+                    cur_mapped = true;
+                }
+                if let Some((_, trailing)) = saved_logical_idx {
+                    new_saved = (row_idx, trailing.min(new_cols - 1));
+                    saved_mapped = true;
+                }
+                reflowed_rows.push(vec![empty; new_cols]);
+                r = end_r + 1;
+                continue;
+            }
+
+            let mut out_row = vec![empty; new_cols];
+            let mut col = 0usize;
+            let mut i = 0usize;
+            while i < logical.len() {
+                let cell = logical[i];
+                let is_wide_pair =
+                    cell.is_wide() && i + 1 < logical.len() && logical[i + 1].is_wide_spacer();
+                let unit_w = if is_wide_pair { 2 } else { 1 };
+
+                if col + unit_w > new_cols {
+                    if col == new_cols - 1 && unit_w == 2 {
+                        let mut pad = empty;
+                        pad.flags |= CELL_WIDE_SPACER | CELL_WRAP;
+                        out_row[col] = pad;
+                    } else if col > 0 {
+                        out_row[new_cols - 1].flags |= CELL_WRAP;
+                    }
+                    reflowed_rows.push(out_row);
+                    out_row = vec![empty; new_cols];
+                    col = 0;
+                }
+
+                let row_idx = reflowed_rows.len();
+                if cur_logical_idx == Some((i, 0)) {
+                    new_cur = (row_idx, col);
+                    cur_mapped = true;
+                }
+                if saved_logical_idx == Some((i, 0)) {
+                    new_saved = (row_idx, col);
+                    saved_mapped = true;
+                }
+
+                if is_wide_pair {
+                    out_row[col] = cell;
+                    out_row[col + 1] = logical[i + 1];
+                    if cur_logical_idx == Some((i + 1, 0)) {
+                        new_cur = (row_idx, col + 1);
+                        cur_mapped = true;
+                    }
+                    if saved_logical_idx == Some((i + 1, 0)) {
+                        new_saved = (row_idx, col + 1);
+                        saved_mapped = true;
+                    }
+                    col += 2;
+                    i += 2;
+                } else {
+                    // Never copy an orphaned wide lead or stray wide spacer.
+                    if cell.is_wide() || cell.is_wide_spacer() {
+                        out_row[col] = empty;
+                    } else {
+                        out_row[col] = cell;
+                    }
+                    col += 1;
+                    i += 1;
+                }
+
+                if col == new_cols && i < logical.len() {
+                    out_row[new_cols - 1].flags |= CELL_WRAP;
+                    reflowed_rows.push(out_row);
+                    out_row = vec![empty; new_cols];
+                    col = 0;
+                }
+            }
+
+            let final_row_idx = reflowed_rows.len();
+            if let Some((idx, trailing)) = cur_logical_idx {
+                if !cur_mapped && idx == logical.len() {
+                    new_cur = (final_row_idx, col.saturating_add(trailing).min(new_cols - 1));
+                    cur_mapped = true;
+                }
+            }
+            if let Some((idx, trailing)) = saved_logical_idx {
+                if !saved_mapped && idx == logical.len() {
+                    new_saved = (final_row_idx, col.saturating_add(trailing).min(new_cols - 1));
+                    saved_mapped = true;
+                }
+            }
+            reflowed_rows.push(out_row);
+
+            r = end_r + 1;
+        }
+
+        if !cur_mapped {
+            new_cur = (
+                reflowed_rows.len().saturating_sub(1),
+                cur_x.min(new_cols - 1),
+            );
+        }
+        if !saved_mapped {
+            new_saved = (
+                saved_y.min(reflowed_rows.len().saturating_sub(1)),
+                saved_x.min(new_cols - 1),
+            );
+        }
+
+        let overflow = if reflowed_rows.len() > new_rows {
+            reflowed_rows.len() - new_rows
+        } else {
+            0
+        };
+
+        if overflow > 0 {
+            if self.max_scrollback > 0 {
+                for row in &reflowed_rows[..overflow] {
+                    self.push_slice_to_scrollback(row, MAX_SCROLLBACK_CELLS);
+                }
+            } else {
+                self.advance_evicted_rows(overflow);
+            }
+        }
+
+        let mut new_cells = vec![empty; cell_count];
+        for (dst_r, row) in reflowed_rows[overflow..].iter().take(new_rows).enumerate() {
+            let dst = dst_r * new_cols;
+            new_cells[dst..dst + new_cols].copy_from_slice(&row[..new_cols]);
+        }
+
+        self.cells = new_cells;
+        self.grid_top = 0;
+        self.cols = new_cols;
+        self.rows = new_rows;
+        self.cursor_y = new_cur.0.saturating_sub(overflow).min(new_rows - 1);
+        self.cursor_x = new_cur.1.min(new_cols - 1);
+        self.saved_cursor.y = new_saved.0.saturating_sub(overflow).min(new_rows - 1);
+        self.saved_cursor.x = new_saved.1.min(new_cols - 1);
+        if self.saved_cursor.x + 1 < new_cols {
+            self.saved_cursor.wrap_next = false;
+        }
+        self.display_offset = self.display_offset.min(self.scrollback.len());
+        self.selection = None;
+        self.wrap_next = false;
+        self.scroll_top = 0;
+        self.scroll_bottom = new_rows - 1;
+        self.grapheme.invalidate();
+        self.alt_cells_cache = None;
+        self.alt_cache_preserved = false;
         self.clean_reset = false;
         self.mark_all_dirty();
     }
@@ -1451,11 +1826,11 @@ impl Terminal {
             let alt_cells = match self.alt_cells_cache.take() {
                 Some(mut cached) => {
                     if !clear_alt && self.alt_cache_preserved && cached.len() == cell_count {
-                        cached
+                        *cached
                     } else {
                         cached.clear();
                         cached.resize(cell_count, empty);
-                        cached
+                        *cached
                     }
                 }
                 None => vec![empty; cell_count],
@@ -1518,7 +1893,7 @@ impl Terminal {
         if let Some(saved) = self.alt_screen.take() {
             self.clean_reset = false;
             let old_alt = std::mem::replace(&mut self.cells, saved.cells);
-            self.alt_cells_cache = Some(old_alt);
+            self.alt_cells_cache = Some(Box::new(old_alt));
             self.alt_cache_preserved = !clear_alt_on_leave;
             self.grid_top = 0;
             self.selection = None;

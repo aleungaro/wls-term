@@ -2,6 +2,16 @@
 
 Notable highlights for each release of **wls-term** (formerly `niri-term`).
 
+## v1.16.0 (2026-12-26)
+- **Tier 2 Performance, Daily-Driver UX & Reproducible Benchmarks:**
+  - **Renderer & Rasterizer Optimizations:** Eliminated full-repaint framebuffer double-write in `render_frame_into()` (margins painted directly; Pass 1 paints all visible column runs including `default_bg`) and reused a persistent `raster_scratch: Vec<f32>` buffer across `FontRenderer` / `GlyphBatch` / `CoverageBuilder` (`0` per-glyph heap allocations during rasterization).
+  - **`CELL_WRAP`-Aware Resize Line Reflow:** Primary-screen column resizes now unwrap and re-wrap soft-wrapped logical lines, tracking cursor and saved-cursor coordinates, preserving wide-char wrap-padding invariants, and pushing top overflow rows into scrollback (alt-screen remains cropped for TUI fidelity).
+  - **Incremental Scrollback Search (`Ctrl+Shift+F`):** Zero-idle-RSS lazy search across scrollback and live grid (`Enter`/`Down`/`Ctrl+N` next, `Shift+Enter`/`Up`/`Ctrl+P` previous, `Esc` exit) with cold-path match highlighting and topbar query/counter display.
+  - **`OSC 7` Working Directory Support:** Parses validated local `file://[host]/path` URIs (with `%XX` decoding and host/control-char filtering) for instant topbar CWD updates ahead of `/proc/<pid>/cwd` fallback.
+  - **Wayland Drag-and-Drop Path Pasting:** Accepts `text/uri-list` and plain text drops via bounded non-blocking pipes, converting `file://` URIs into shell-escaped local paths.
+  - **`SIGUSR1` Live Config Reload:** Non-blocking Linux `signalfd(SIGUSR1)` event source reloads colors, ANSI palette, cursor style/color, font/size, padding, scrollback cap, topbar, and `OSC 52` live without restarting the shell.
+  - **Reproducible Benchmark Harness:** Checked in `src/bench.rs` behind `--features bench` (`cargo run --release --features bench -- --bench` / `--bench-mem`, `0 B` overhead in default release builds).
+
 ## v1.15.2 (2026-12-26)
 - **Tier 1 Hardening, Input & VT Fixes:**
   - Hardened `DeadKeyComposer::load_default()` with non-blocking regular-file `OpenOptions` (`O_NONBLOCK | O_CLOEXEC | O_NOCTTY`), 64 KiB cap, and UTF-8-safe truncation; added unmapped dead-key fallback (e.g. `~/` and `'s` on US-Intl); added `Num_Lock`/`Scroll_Lock`/`ISO_Level5_Shift`/`Mode_switch` to `is_modifier_keysym()`; reset composer in `release_keyboard_for_seat()`.

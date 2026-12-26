@@ -9,8 +9,8 @@
 ## Highlights
 
 - **Pure Native Wayland:** `wl_shm` double-buffered dirty-row rendering, fractional scaling (`wp_fractional_scale_v1` + `wp_viewporter`), opaque surface hint, and compositor cursor shapes.
-- **Full TUI & Unicode 16.0 Compliance:** `xterm-256color` VT parity, pure-Rust Unicode 16.0 grapheme widths, Kitty keyboard protocol, `modifyOtherKeys`, SGR mouse reporting, synchronized output (`?2026`), and pixel-exact box/block/braille drawing.
-- **Clipboard, Selection & Clickable URLs:** Drag, double-click word, and triple-click logical-line selection with primary selection + clipboard, `OSC 8` hyperlinks and plain-text `http(s)://` `Ctrl+Click` launching via `xdg-open`, and opt-in write-only `OSC 52`.
+- **Full TUI & Unicode 16.0 Compliance:** `xterm-256color` VT parity, pure-Rust Unicode 16.0 grapheme widths, Kitty keyboard protocol, `modifyOtherKeys`, SGR mouse reporting, synchronized output (`?2026`), `OSC 7` working directory reporting, `CELL_WRAP`-aware resize reflow, and pixel-exact box/block/braille drawing.
+- **Clipboard, Selection, Search & Clickable URLs:** Drag, double-click word, and triple-click logical-line selection with primary selection + clipboard, Wayland drag-and-drop file path pasting (`text/uri-list`), incremental scrollback search (`Ctrl+Shift+F`), `OSC 8` hyperlinks and plain-text `http(s)://` `Ctrl+Click` launching via `xdg-open`, opt-in write-only `OSC 52`, and `SIGUSR1` live config reload.
 - **Minimal Toggleable Top Bar:** Optional 28 px light/dark-harmonized header showing live CWD, active command, scrollback offset, visual `BEL`, close button (`×`), and Wayland headerbar drag/maximize/menu controls.
 - **Lightweight & Quiet:** `1.39 MiB` release binary, `~1.4 MiB` PSS, `0.0` idle wakeups/sec, 1 OS thread, 3 dynamic libs (`libxkbcommon`, `libgcc_s`, `libc`).
 - **Security Hardened:** `#![deny(unsafe_code)]` outside `src/pty.rs` and `src/render/font_mmap.rs`, isolated PTY child FDs, bounded parsers/pools/pipes, strict URL & `OSC 52` validation, and Bidi/control sanitization.
@@ -102,6 +102,8 @@ Set `WLS_TERM_FONT=/path/to/font.ttf` to override the primary monospace font via
 | `Left Drag` / `Double Click` / `Triple Click` | Select text / word / full logical line to primary selection (`Shift` bypasses TUI mouse reporting) |
 | `Middle Click` | Paste primary selection (falls back to clipboard; `Shift+Middle Click` in TUI apps) |
 | `Ctrl + Shift + C` / `Ctrl + Shift + V` | Copy / paste via Wayland clipboard |
+| `Ctrl + Shift + F` | Incremental case-insensitive scrollback search (`Enter` / `Shift+Enter` next/prev, `Esc` close) |
+| `Drag & Drop` | Paste shell-escaped local file paths (`text/uri-list`) or dropped text |
 | `Ctrl + Hover` / `Ctrl + Click` | Highlight and open `OSC 8` or `http(s)://` URL via `xdg-open` |
 | `Wheel` / `Touchpad` / `Shift + PgUp/PgDn` | Scroll history (or forward wheel to TUI apps) |
 | `Shift + Up/Down` / `Shift + Home/End` | Scroll 3 lines / jump to top or bottom (forwarded to TUIs on alt-screen or Kitty/modifyOtherKeys) |

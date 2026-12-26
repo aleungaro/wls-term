@@ -9,6 +9,7 @@ use smithay_client_toolkit::{
     data_device_manager::{
         DataDeviceManagerState, ReadPipe, WritePipe,
         data_device::DataDevice,
+        data_offer::DragOffer,
         data_source::CopyPasteSource,
     },
     primary_selection::{
@@ -23,15 +24,20 @@ use smithay_client_toolkit::{
         },
         client::{
             Connection, QueueHandle,
-            protocol::{wl_data_source::WlDataSource, wl_seat::WlSeat},
+            protocol::{
+                wl_data_device_manager::DndAction, wl_data_source::WlDataSource, wl_seat::WlSeat,
+            },
         },
         protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
     },
 };
 
 use crate::clipboard::MAX_PASTE_BYTES;
+use crate::term::percent_decode_uri_path;
 
 use super::App;
+
+const DND_URI_LIST_MIME: &str = "text/uri-list";
 
 pub const CLIPBOARD_MIMES: [&str; 4] = [
     "text/plain;charset=utf-8",
@@ -345,7 +351,7 @@ impl WaylandClipboard {
 
         let read_pipe = offer.receive(mime).ok()?;
         let _ = conn.flush();
-        self.start_read_pipe_paste(read_pipe, loop_handle);
+        self.start_read_pipe_paste(read_pipe, loop_handle, false, None);
         None
     }
 
@@ -373,16 +379,66 @@ impl WaylandClipboard {
 
         let read_pipe = offer.receive(mime).ok()?;
         let _ = conn.flush();
-        self.start_read_pipe_paste(read_pipe, loop_handle);
+        self.start_read_pipe_paste(read_pipe, loop_handle, false, None);
         None
+    }
+
+    /// Accepts a Wayland drag-and-drop offer (`text/uri-list` preferred, else plain text)
+    /// with `DndAction::Copy`.
+    pub fn handle_dnd_enter(&self, conn: &Connection) {
+        let Some(offer) = self.device.as_ref().and_then(|d| d.data().drag_offer()) else {
+            return;
+        };
+        let mime = offer.with_mime_types(|offered| pick_dnd_mime(offered));
+        offer.accept_mime_type(offer.serial, mime.clone());
+        if mime.is_some() {
+            offer.set_actions(DndAction::Copy, DndAction::Copy);
+        } else {
+            offer.set_actions(DndAction::None, DndAction::None);
+        }
+        let _ = conn.flush();
+    }
+
+    /// Receives a dropped Wayland drag-and-drop payload asynchronously, converting
+    /// `text/uri-list` `file://` entries into shell-escaped paths before pasting.
+    pub fn handle_dnd_drop(
+        &mut self,
+        conn: &Connection,
+        loop_handle: &LoopHandle<'static, App>,
+    ) {
+        self.cancel_active_paste(loop_handle);
+        let Some(offer) = self.device.as_ref().and_then(|d| d.data().drag_offer()) else {
+            return;
+        };
+        let Some(mime) = offer.with_mime_types(|offered| pick_dnd_mime(offered)) else {
+            offer.destroy();
+            let _ = conn.flush();
+            return;
+        };
+        let is_uri_list = mime == DND_URI_LIST_MIME;
+        match offer.receive(mime) {
+            Ok(read_pipe) => {
+                let _ = conn.flush();
+                self.start_read_pipe_paste(read_pipe, loop_handle, is_uri_list, Some(offer));
+            }
+            Err(_) => {
+                offer.destroy();
+                let _ = conn.flush();
+            }
+        }
     }
 
     fn start_read_pipe_paste(
         &mut self,
         read_pipe: ReadPipe,
         loop_handle: &LoopHandle<'static, App>,
+        is_uri_list: bool,
+        mut dnd_offer: Option<DragOffer>,
     ) {
         if crate::pty::set_nonblocking(read_pipe.as_fd()).is_err() {
+            if let Some(offer) = dnd_offer.take() {
+                offer.destroy();
+            }
             // Abort cleanly without registering a potentially blocking FD in calloop.
             return;
         }
@@ -396,8 +452,20 @@ impl WaylandClipboard {
                 match (&**file).read(&mut chunk[..max_read]) {
                     Ok(0) => {
                         state.clipboard.finish_active_paste(&state.loop_handle);
+                        if let Some(offer) = dnd_offer.take() {
+                            offer.finish();
+                            offer.destroy();
+                            let _ = state.conn.flush();
+                        }
                         let text = String::from_utf8_lossy(&collected);
-                        state.send_pasted_text(&text);
+                        if is_uri_list {
+                            let formatted = parse_uri_list_for_paste(&text);
+                            if !formatted.is_empty() {
+                                state.send_pasted_text(&formatted);
+                            }
+                        } else {
+                            state.send_pasted_text(&text);
+                        }
                         return PostAction::Remove;
                     }
                     Ok(n) => {
@@ -406,9 +474,21 @@ impl WaylandClipboard {
                         collected.extend_from_slice(&chunk[..n.min(remaining)]);
                         if collected.len() >= MAX_PASTE_BYTES {
                             state.clipboard.finish_active_paste(&state.loop_handle);
+                            if let Some(offer) = dnd_offer.take() {
+                                offer.finish();
+                                offer.destroy();
+                                let _ = state.conn.flush();
+                            }
                             let safe_bytes = trim_incomplete_utf8_tail(&collected);
                             let text = String::from_utf8_lossy(safe_bytes);
-                            state.send_pasted_text(&text);
+                            if is_uri_list {
+                                let formatted = parse_uri_list_for_paste(&text);
+                                if !formatted.is_empty() {
+                                    state.send_pasted_text(&formatted);
+                                }
+                            } else {
+                                state.send_pasted_text(&text);
+                            }
                             return PostAction::Remove;
                         }
                     }
@@ -418,6 +498,10 @@ impl WaylandClipboard {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => {
                         state.clipboard.finish_active_paste(&state.loop_handle);
+                        if let Some(offer) = dnd_offer.take() {
+                            offer.destroy();
+                            let _ = state.conn.flush();
+                        }
                         return PostAction::Remove;
                     }
                 }
@@ -454,6 +538,67 @@ fn pick_preferred_mime(offered: &[String]) -> Option<String> {
         .iter()
         .find(|&&pref| offered.iter().any(|m| m == pref))
         .map(|&s| s.to_string())
+}
+
+fn pick_dnd_mime(offered: &[String]) -> Option<String> {
+    if offered.iter().any(|m| m == DND_URI_LIST_MIME) {
+        return Some(DND_URI_LIST_MIME.to_string());
+    }
+    pick_preferred_mime(offered)
+}
+
+/// Converts a `text/uri-list` drag-and-drop payload into space-separated, shell-escaped local
+/// file paths (decoding `file://[localhost]/...` percent escapes and ignoring `#` comments).
+pub fn parse_uri_list_for_paste(raw: &str) -> String {
+    let mut parts = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix("file://") else {
+            continue;
+        };
+        let Some(slash_idx) = rest.find('/') else {
+            continue;
+        };
+        let host = &rest[..slash_idx];
+        if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+            continue;
+        }
+        let Some(decoded) = percent_decode_uri_path(&rest[slash_idx..]) else {
+            continue;
+        };
+        if decoded.is_empty() || decoded.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+            continue;
+        }
+        parts.push(shell_quote_path(&decoded));
+    }
+    parts.join(" ")
+}
+
+fn shell_quote_path(path: &str) -> String {
+    let needs_quotes = path.is_empty()
+        || path.bytes().any(|b| {
+            !matches!(
+                b,
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'.' | b'_' | b'-' | b'@' | b':' | b'+'
+            )
+        });
+    if !needs_quotes {
+        return path.to_string();
+    }
+    let mut quoted = String::with_capacity(path.len() + 2);
+    quoted.push('\'');
+    for ch in path.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
 }
 
 /// Drops a trailing incomplete multi-byte UTF-8 sequence when a byte stream was truncated at a byte cap.
@@ -507,5 +652,22 @@ mod tests {
         // Truly invalid lead byte (not a valid incomplete UTF-8 sequence) is left for lossy decode.
         let invalid = [0x61, 0xC0];
         assert_eq!(trim_incomplete_utf8_tail(&invalid), &invalid);
+    }
+
+    #[test]
+    fn parses_dnd_uri_list_with_percent_decoding_shell_quoting_and_filtering() {
+        let payload = concat!(
+            "# comment line\r\n",
+            "file:///home/user/simple.txt\r\n",
+            "file://localhost/tmp/my%20file%20name.rs\r\n",
+            "file:///tmp/it's%20ok.txt\r\n",
+            "file://remote.host/etc/shadow\r\n",
+            "https://example.com/not-a-file\r\n",
+            "file:///tmp/bad%0Anewline.txt\r\n",
+        );
+        assert_eq!(
+            parse_uri_list_for_paste(payload),
+            "/home/user/simple.txt '/tmp/my file name.rs' '/tmp/it'\\''s ok.txt'"
+        );
     }
 }

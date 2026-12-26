@@ -325,6 +325,7 @@ pub enum KeyAction {
     ScrollBottom,
     ZoomFont(f32),
     ResetFont,
+    ToggleSearch,
     None,
 }
 
@@ -358,11 +359,12 @@ pub fn translate_key(
         return KeyAction::None;
     }
 
-    // Built-in clipboard & font zoom shortcuts: Ctrl + Shift + (C / V / + / - / 0)
+    // Built-in clipboard, search & font zoom shortcuts: Ctrl + Shift + (C / V / F / + / - / 0)
     if modifiers.ctrl && modifiers.shift && !modifiers.alt {
         match event.keysym {
             Keysym::C | Keysym::c => return KeyAction::Copy,
             Keysym::V | Keysym::v => return KeyAction::Paste,
+            Keysym::F | Keysym::f => return KeyAction::ToggleSearch,
             Keysym::plus | Keysym::equal => return KeyAction::ZoomFont(1.0),
             Keysym::underscore | Keysym::minus => return KeyAction::ZoomFont(-1.0),
             Keysym::parenright | Keysym::_0 => return KeyAction::ResetFont,

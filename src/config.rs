@@ -53,6 +53,7 @@ pub struct AppConfig {
     pub app_id: Option<String>,
     pub working_dir: Option<String>,
     pub command: Option<Vec<String>>,
+    pub config_path: Option<PathBuf>,
 }
 
 impl Default for AppConfig {
@@ -73,6 +74,7 @@ impl Default for AppConfig {
             app_id: None,
             working_dir: None,
             command: None,
+            config_path: None,
         }
     }
 }

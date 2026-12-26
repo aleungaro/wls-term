@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::mem;
 use std::os::fd::OwnedFd;
+use std::path::PathBuf;
 use std::process::Child;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -32,7 +33,7 @@ use smithay_client_toolkit::{
     registry::RegistryState,
     seat::{
         SeatState,
-        keyboard::{KeyEvent, Modifiers},
+        keyboard::{KeyEvent, Keysym, Modifiers},
         pointer::{AxisScroll, cursor_shape::CursorShapeManager},
     },
     shell::{
@@ -46,11 +47,12 @@ use smithay_client_toolkit::{
 };
 
 use crate::clipboard::format_paste_payload;
+use crate::config::{CursorStyle, load_config_file};
 use crate::input::{
     ComposeResult, DeadKeyComposer, KeyAction, encode_alt_scroll_key,
     encode_mouse_wheel_with_mods, translate_key,
 };
-use crate::pty::{Pty, sanitize_label};
+use crate::pty::{Pty, format_display_cwd, sanitize_label};
 use crate::render::{
     DamageRect, FrameParams,
     canvas::Canvas,
@@ -59,7 +61,7 @@ use crate::render::{
     topbar::{TopbarTracker, topbar_height_phys},
 };
 use crate::term::{
-    BoundedVteParser, CursorShape, DirtyState, MAX_COLS, MAX_ROWS, MouseMode, Terminal,
+    BoundedVteParser, CursorShape, DirtyState, MAX_COLS, MAX_ROWS, MouseMode, SearchMatch, Terminal,
 };
 use crate::url::{DetectedUrl, spawn_url_opener};
 
@@ -473,6 +475,17 @@ impl EventSource for PtyEventSource {
     }
 }
 
+/// Lazy scrollback/live search state (allocated only while `Ctrl+Shift+F` search is active).
+#[derive(Default)]
+pub(crate) struct SearchState {
+    pub query: String,
+    pub matches: Vec<SearchMatch>,
+    pub active_idx: usize,
+}
+
+const MAX_SEARCH_QUERY_CHARS: usize = 128;
+const MAX_SEARCH_MATCHES: usize = 4096;
+
 /// Central application state connecting Wayland windowing, clipboard, PTY, and terminal grid.
 pub struct App {
     pub(crate) conn: Connection,
@@ -511,6 +524,9 @@ pub struct App {
     pub(crate) show_topbar: bool,
     pub(crate) pinned_title: Option<String>,
     pub(crate) osc_title: Option<String>,
+    pub(crate) osc_cwd: Option<String>,
+    pub(crate) config_path: Option<PathBuf>,
+    pub(crate) search: Option<SearchState>,
     pub(crate) configured: bool,
     pub(crate) dirty: bool,
     pub(crate) force_full_redraw: bool,
@@ -843,6 +859,24 @@ impl App {
             }
         }
 
+        // OSC 7 shell working directory (preferred over /proc/<pid>/cwd when emitted).
+        if let Some(next_cwd_raw) = self.term.take_osc_cwd_update() {
+            let next_cwd = next_cwd_raw
+                .map(|raw| format_display_cwd(&raw, self.pty.home_dir()))
+                .filter(|clean| !clean.is_empty());
+            if self.osc_cwd != next_cwd {
+                self.osc_cwd = next_cwd.clone();
+                if self.show_topbar && self.topbar.update_cwd(next_cwd) {
+                    self.dirty_topbar = true;
+                    self.dirty = true;
+                }
+            }
+        }
+
+        if self.search.is_some() {
+            self.recompute_search(false);
+        }
+
         if self.hovered_url.is_some() {
             self.refresh_hovered_url();
         }
@@ -979,8 +1013,9 @@ impl App {
 
         let (current_cmd, current_cwd) = self.pty.foreground_snapshot(self.show_topbar);
         let cmd_changed = self.topbar.observe(current_cmd, now);
+        let effective_cwd = self.osc_cwd.clone().or(current_cwd);
         let cwd_changed = if self.show_topbar {
-            self.topbar.update_cwd(current_cwd)
+            self.topbar.update_cwd(effective_cwd)
         } else {
             false
         };
@@ -1090,6 +1125,165 @@ impl App {
         self.dirty = true;
     }
 
+    pub(crate) fn reload_config(&mut self) {
+        let Ok(cfg) = load_config_file(self.config_path.as_deref()) else {
+            return;
+        };
+        self.term.set_default_colors(cfg.foreground, cfg.background);
+        self.term.set_palette(cfg.palette);
+        self.term.set_cursor_color(cfg.cursor_color);
+        self.term.set_default_cursor_shape(match cfg.cursor_style {
+            CursorStyle::Block => CursorShape::Block,
+            CursorStyle::Beam => CursorShape::Beam,
+            CursorStyle::Underline => CursorShape::Underline,
+        });
+        self.term.set_osc52_enabled(cfg.osc52);
+        self.term.set_max_scrollback(cfg.scrollback_lines);
+        self.padding_logical = cfg.padding_logical;
+        self.default_font_px = cfg.font_size;
+        self.show_topbar = cfg.topbar;
+
+        if let Ok(mut next_font) = FontRenderer::with_font(cfg.font_size, cfg.font_path.as_deref())
+        {
+            next_font.set_scale_120(self.scale_120);
+            self.font = next_font;
+        } else {
+            let _ = self.font.set_base_px(cfg.font_size);
+        }
+
+        self.update_grid_geometry();
+    }
+
+    fn recompute_search(&mut self, jump_to_match: bool) {
+        let Some(ref mut state) = self.search else {
+            return;
+        };
+        if state.query.is_empty() {
+            state.matches.clear();
+            state.active_idx = 0;
+        } else {
+            state.matches = self.term.search_text(&state.query, MAX_SEARCH_MATCHES);
+            if state.matches.is_empty() {
+                state.active_idx = 0;
+            } else if jump_to_match {
+                // Default to the bottom-most (most recent) match on incremental query edits.
+                state.active_idx = state.matches.len() - 1;
+                let row = state.matches[state.active_idx].abs_row;
+                self.term.scroll_to_abs_row(row);
+            } else if state.active_idx >= state.matches.len() {
+                state.active_idx = state.matches.len() - 1;
+            }
+        }
+        self.force_full_redraw = true;
+        self.dirty_topbar = true;
+        self.dirty = true;
+    }
+
+    fn step_search_match(&mut self, forward: bool) {
+        let Some(ref mut state) = self.search else {
+            return;
+        };
+        if state.matches.is_empty() {
+            return;
+        }
+        let len = state.matches.len();
+        state.active_idx = if forward {
+            (state.active_idx + 1) % len
+        } else {
+            (state.active_idx + len - 1) % len
+        };
+        let row = state.matches[state.active_idx].abs_row;
+        self.term.scroll_to_abs_row(row);
+        self.force_full_redraw = true;
+        self.dirty_topbar = true;
+        self.dirty = true;
+    }
+
+    fn handle_search_key(&mut self, event: &KeyEvent) -> bool {
+        if self.search.is_none() {
+            return false;
+        }
+        if self.modifiers.logo {
+            return true;
+        }
+        match event.keysym {
+            Keysym::Escape => {
+                self.search = None;
+                self.force_full_redraw = true;
+                self.dirty_topbar = true;
+                self.dirty = true;
+                return true;
+            }
+            Keysym::F | Keysym::f if self.modifiers.ctrl && self.modifiers.shift => {
+                self.search = None;
+                self.force_full_redraw = true;
+                self.dirty_topbar = true;
+                self.dirty = true;
+                return true;
+            }
+            Keysym::c | Keysym::C if self.modifiers.ctrl && !self.modifiers.shift => {
+                self.search = None;
+                self.force_full_redraw = true;
+                self.dirty_topbar = true;
+                self.dirty = true;
+                return true;
+            }
+            Keysym::Return | Keysym::KP_Enter => {
+                self.step_search_match(!self.modifiers.shift);
+                return true;
+            }
+            Keysym::Down | Keysym::KP_Down => {
+                self.step_search_match(true);
+                return true;
+            }
+            Keysym::Up | Keysym::KP_Up => {
+                self.step_search_match(false);
+                return true;
+            }
+            Keysym::n | Keysym::N if self.modifiers.ctrl => {
+                self.step_search_match(!self.modifiers.shift);
+                return true;
+            }
+            Keysym::p | Keysym::P if self.modifiers.ctrl => {
+                self.step_search_match(false);
+                return true;
+            }
+            Keysym::u | Keysym::U if self.modifiers.ctrl => {
+                if let Some(ref mut st) = self.search {
+                    st.query.clear();
+                }
+                self.recompute_search(false);
+                return true;
+            }
+            Keysym::BackSpace => {
+                if let Some(ref mut st) = self.search {
+                    st.query.pop();
+                }
+                self.recompute_search(true);
+                return true;
+            }
+            _ => {}
+        }
+
+        if !self.modifiers.ctrl && !self.modifiers.alt {
+            if let Some(ref text) = event.utf8 {
+                let mut appended = false;
+                if let Some(ref mut st) = self.search {
+                    for ch in text.chars() {
+                        if !ch.is_control() && st.query.chars().count() < MAX_SEARCH_QUERY_CHARS {
+                            st.query.push(ch);
+                            appended = true;
+                        }
+                    }
+                }
+                if appended {
+                    self.recompute_search(true);
+                }
+            }
+        }
+        true
+    }
+
     pub(crate) fn handle_key_input(&mut self, event: KeyEvent) {
         let mut composed_event: Option<KeyEvent> = None;
         match self.composer.feed(event.keysym, self.modifiers) {
@@ -1102,6 +1296,10 @@ impl App {
             ComposeResult::PassThrough => {}
         }
         let active_event = composed_event.as_ref().unwrap_or(&event);
+
+        if self.handle_search_key(active_event) {
+            return;
+        }
 
         match translate_key(
             active_event,
@@ -1182,6 +1380,16 @@ impl App {
                 if self.font.set_base_px(self.default_font_px) {
                     self.update_grid_geometry();
                 }
+            }
+            KeyAction::ToggleSearch => {
+                if self.search.is_some() {
+                    self.search = None;
+                } else {
+                    self.search = Some(SearchState::default());
+                }
+                self.force_full_redraw = true;
+                self.dirty_topbar = true;
+                self.dirty = true;
             }
             KeyAction::None => {}
         }
@@ -1569,13 +1777,24 @@ impl App {
 
         let mut canvas = Canvas::new(raw_slice, width as usize, height as usize);
         let active_cmd = self.topbar.active_command();
-        let topbar_label = self
-            .pinned_title
+        let search_banner = self.search.as_ref().map(|st| {
+            if st.matches.is_empty() {
+                format!("/ {}  [0/0]", st.query)
+            } else {
+                format!("/ {}  [{}/{}]", st.query, st.active_idx + 1, st.matches.len())
+            }
+        });
+        let topbar_label = search_banner
             .as_deref()
+            .or(self.pinned_title.as_deref())
             .or(self.osc_title.as_deref())
             .or(active_cmd)
             .unwrap_or(APP_NAME);
         let topbar_cwd = self.topbar.cwd();
+        let (search_matches, search_active) = match self.search.as_ref() {
+            Some(st) if !st.matches.is_empty() => (st.matches.as_slice(), Some(st.active_idx)),
+            _ => (&[][..], None),
+        };
 
         render_frame_into(
             &mut canvas,
@@ -1584,7 +1803,7 @@ impl App {
                 term: &self.term,
                 topbar_label,
                 topbar_cwd,
-                has_active_command: active_cmd.is_some(),
+                has_active_command: search_banner.is_some() || active_cmd.is_some(),
                 show_topbar: self.show_topbar,
                 bell_active: self.bell_active,
                 close_button: self.pointer_state.close_button_state(),
@@ -1594,6 +1813,8 @@ impl App {
                 dirty: render_dirty,
                 dirty_topbar: render_dirty_topbar,
                 hovered_url: self.hovered_url.as_ref().map(|h| (h.start, h.end)),
+                search_matches,
+                search_active,
             },
             &mut self.damage_buf,
         );

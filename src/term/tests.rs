@@ -3202,3 +3202,134 @@ fn osc8_wide_overlap_rep_and_grapheme_respect_grid_op_budget() {
     );
     assert_hyperlink_store_invariants(&gterm);
 }
+
+#[test]
+fn osc7_cwd_parsing_host_filtering_and_reset() {
+    let mut term = Terminal::new(80, 24);
+    let mut parser = vte::Parser::new();
+
+    assert_eq!(term.take_osc_cwd_update(), None);
+
+    // Local file:// with percent-encoded spaces and UTF-8.
+    parser.advance(
+        &mut term,
+        b"\x1b]7;file:///home/user/My%20Projects/caf%C3%A9\x07",
+    );
+    assert_eq!(
+        term.take_osc_cwd_update(),
+        Some(Some("/home/user/My Projects/café".to_string()))
+    );
+    assert_eq!(term.take_osc_cwd_update(), None);
+
+    // localhost (case-insensitive) is accepted.
+    parser.advance(&mut term, b"\x1b]7;file://LocalHost/tmp/work\x1b\\");
+    assert_eq!(term.take_osc_cwd_update(), Some(Some("/tmp/work".to_string())));
+
+    // Remote host, non-file scheme, and control bytes are rejected without mutating state.
+    parser.advance(&mut term, b"\x1b]7;file://evil.example.com/etc/passwd\x07");
+    parser.advance(&mut term, b"\x1b]7;https://example.com/foo\x07");
+    parser.advance(&mut term, b"\x1b]7;file:///tmp/bad%00path\x07");
+    parser.advance(&mut term, b"\x1b]7;file:///tmp/bad%0Apath\x07");
+    assert_eq!(term.take_osc_cwd_update(), None);
+
+    // Empty OSC 7 clears stored CWD.
+    parser.advance(&mut term, b"\x1b]7;\x07");
+    assert_eq!(term.take_osc_cwd_update(), Some(None));
+
+    // ESC c (RIS) also clears stored CWD.
+    parser.advance(&mut term, b"\x1b]7;file:///var/tmp\x07");
+    assert_eq!(term.take_osc_cwd_update(), Some(Some("/var/tmp".to_string())));
+    parser.advance(&mut term, b"\x1bc");
+    assert_eq!(term.take_osc_cwd_update(), Some(None));
+}
+
+#[test]
+fn primary_resize_reflows_wrapped_lines_tracks_cursor_and_preserves_wide_chars() {
+    let mut term = Terminal::with_config(10, 4, DEFAULT_FG, DEFAULT_BG, 50);
+    let mut parser = vte::Parser::new();
+
+    // Write a 12-char line that soft-wraps across rows 0..1 ("0123456789" + "AB").
+    parser.advance(&mut term, b"0123456789AB");
+    assert_eq!((term.cursor_x, term.cursor_y), (2, 1));
+    assert!(term.visible_row(0)[9].is_wrapped());
+
+    // Widen 10 -> 15: soft-wrapped line unwraps onto row 0 and cursor moves to (12, 0).
+    term.resize(15, 4);
+    assert_eq!(row_text(term.visible_row(0)).trim_end(), "0123456789AB");
+    assert!(!term.visible_row(0)[14].is_wrapped());
+    assert_eq!((term.cursor_x, term.cursor_y), (12, 0));
+
+    // Shrink 15 -> 6: "0123456789AB" wraps into "012345" (wrap) + "6789AB".
+    term.resize(6, 4);
+    assert_eq!(row_text(term.visible_row(0)), "012345");
+    assert!(term.visible_row(0)[5].is_wrapped());
+    assert_eq!(row_text(term.visible_row(1)), "6789AB");
+    assert_eq!(term.cursor_y, 1);
+
+    // Wide char reflow: "a中b" at width 6 -> shrink to width 3 places wrap-pad spacer on row 0
+    // and moves '中' cleanly to cols 0..1 of row 1 without orphaning.
+    let mut wterm = Terminal::with_config(6, 4, DEFAULT_FG, DEFAULT_BG, 50);
+    parser.advance(&mut wterm, "ab中c".as_bytes());
+    wterm.resize(3, 4);
+    assert_wide_invariants(wterm.visible_row(0));
+    assert_wide_invariants(wterm.visible_row(1));
+    assert_eq!(wterm.visible_row(0)[0].ch, 'a');
+    assert_eq!(wterm.visible_row(0)[1].ch, 'b');
+    assert!(wterm.visible_row(0)[2].is_wrapped());
+    assert_eq!(wterm.visible_row(1)[0].ch, '中');
+    assert!(wterm.visible_row(1)[0].is_wide());
+    assert!(wterm.visible_row(1)[1].is_wide_spacer());
+    assert_eq!(wterm.visible_row(1)[2].ch, 'c');
+
+    // Widen back 3 -> 6: unwraps cleanly back to "ab中c" on row 0 without stray padding space.
+    wterm.resize(6, 4);
+    assert_wide_invariants(wterm.visible_row(0));
+    assert_eq!(wterm.visible_row(0)[0].ch, 'a');
+    assert_eq!(wterm.visible_row(0)[1].ch, 'b');
+    assert_eq!(wterm.visible_row(0)[2].ch, '中');
+    assert!(wterm.visible_row(0)[3].is_wide_spacer());
+    assert_eq!(wterm.visible_row(0)[4].ch, 'c');
+}
+
+#[test]
+fn scrollback_search_finds_matches_case_insensitively_and_scrolls() {
+    let mut term = Terminal::with_config(20, 3, DEFAULT_FG, DEFAULT_BG, 50);
+    let mut parser = vte::Parser::new();
+
+    parser.advance(
+        &mut term,
+        b"alpha beta\r\nGAMMA error\r\ndelta\r\nepsilon Error!\r\nomega",
+    );
+    assert!(term.scrollback_len() >= 2);
+
+    let matches = term.search_text("error", 100);
+    assert_eq!(matches.len(), 2);
+    assert_eq!(matches[0].start_col, 6);
+    assert_eq!(matches[0].end_col, 10);
+    assert_eq!(matches[1].start_col, 8);
+    assert_eq!(matches[1].end_col, 12);
+
+    // Jump to match in scrollback.
+    assert!(term.scroll_to_abs_row(matches[0].abs_row));
+    assert!(term.display_offset > 0);
+
+    // Respects max_matches cap.
+    assert_eq!(term.search_text("e", 2).len(), 2);
+}
+
+#[test]
+fn live_config_reload_updates_default_colors_and_scrollback_cap() {
+    let mut term = Terminal::with_config(10, 2, DEFAULT_FG, DEFAULT_BG, 10);
+    let mut parser = vte::Parser::new();
+    parser.advance(&mut term, b"L0\r\nL1\r\nL2\r\nL3\r\nL4");
+    assert_eq!(term.scrollback_len(), 3);
+
+    let new_fg = Rgb(0x11, 0x22, 0x33);
+    let new_bg = Rgb(0xee, 0xee, 0xee);
+    term.set_default_colors(new_fg, new_bg);
+    assert_eq!(term.visible_row(0)[0].fg, new_fg);
+    assert_eq!(term.visible_row(0)[0].bg, new_bg);
+
+    term.set_max_scrollback(1);
+    assert_eq!(term.scrollback_len(), 1);
+}

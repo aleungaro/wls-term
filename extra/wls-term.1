@@ -1,4 +1,4 @@
-.TH WLS-TERM 1 "2026-12-26" "wls-term 1.15.2" "User Commands"
+.TH WLS-TERM 1 "2026-12-26" "wls-term 1.16.0" "User Commands"
 .SH NAME
 wls-term \- Wayland Simple Term, a minimal native Wayland terminal emulator
 .SH SYNOPSIS
@@ -110,6 +110,14 @@ Copy selected text to the Wayland clipboard.
 .B Ctrl+Shift+V
 Paste from the Wayland clipboard.
 .TP
+.B Ctrl+Shift+F
+Toggle incremental case-insensitive scrollback and live-grid search
+(\fBEnter\fR / \fBDown\fR / \fBCtrl+N\fR for next match, \fBShift+Enter\fR /
+\fBUp\fR / \fBCtrl+P\fR for previous match, \fBEscape\fR to exit).
+.TP
+.B Drag and Drop
+Drop files (\fBtext/uri-list\fR) or text onto the window to paste shell-escaped local paths.
+.TP
 .B Middle Click
 Paste from the Wayland primary selection.
 .TP
@@ -137,6 +145,11 @@ release to cancel), drag the top bar with the left button to move the window
 (\fBxdg_toplevel.move\fR), double-click the top bar to toggle maximize when supported by
 the compositor, or right-click the top bar to open the compositor window menu
 (\fBxdg_toplevel.show_window_menu\fR).
+.SH SIGNALS
+.TP
+.B SIGUSR1
+Reload the configuration file live (colors, ANSI palette, cursor style/color,
+font/size, padding, scrollback cap, topbar, and OSC 52 setting) without restarting the shell.
 .SH ENVIRONMENT
 .TP
 .B WLS_TERM_FONT

@@ -10,7 +10,7 @@ use crate::clipboard::GridPoint;
 use crate::term::color::{
     CURSOR_COLOR, CURSOR_COLOR_DARK, DEFAULT_BG, DEFAULT_FG, Rgb, SELECTION_BG, SELECTION_FG,
 };
-use crate::term::{Cell, CursorShape, DirtyState, Terminal};
+use crate::term::{Cell, CursorShape, DirtyState, SearchMatch, Terminal};
 
 use canvas::Canvas;
 use font::{FontRenderer, GlyphBatch, GlyphStyle};
@@ -42,6 +42,8 @@ pub struct FrameParams<'a> {
     pub dirty: DirtyState,
     pub dirty_topbar: bool,
     pub hovered_url: Option<(GridPoint, GridPoint)>,
+    pub search_matches: &'a [SearchMatch],
+    pub search_active: Option<usize>,
 }
 
 struct RowRenderContext<'a> {
@@ -49,6 +51,8 @@ struct RowRenderContext<'a> {
     default_bg: Rgb,
     selection_bounds: Option<(GridPoint, GridPoint)>,
     hovered_url_bounds: Option<(GridPoint, GridPoint)>,
+    search_matches: &'a [SearchMatch],
+    search_active: Option<usize>,
     focused: bool,
     grid_origin_x: usize,
     grid_right_x: usize,
@@ -120,6 +124,8 @@ pub fn render_frame_into(
         default_bg,
         selection_bounds,
         hovered_url_bounds: params.hovered_url,
+        search_matches: params.search_matches,
+        search_active: params.search_active,
         focused: params.focused,
         grid_origin_x,
         grid_right_x,
@@ -153,13 +159,29 @@ pub fn render_frame_into(
                 },
             );
         }
-        canvas.fill_rect(
-            0,
-            topbar_h,
-            canvas.width,
-            canvas.height.saturating_sub(topbar_h),
-            default_bg,
-        );
+        let grid_end_y = grid_origin_y
+            .saturating_add(term.rows.saturating_mul(cell_h))
+            .min(canvas.height);
+        let grid_end_x = grid_origin_x
+            .saturating_add(ctx.max_visible_cols.saturating_mul(cell_w))
+            .min(canvas.width);
+        // Paint only the 4 outer margin strips with default_bg; render_row() Pass 1 paints every
+        // visible grid cell background once, eliminating full-framebuffer double-writes.
+        if grid_origin_y > topbar_h {
+            canvas.fill_rect(0, topbar_h, canvas.width, grid_origin_y - topbar_h, default_bg);
+        }
+        if canvas.height > grid_end_y {
+            canvas.fill_rect(0, grid_end_y, canvas.width, canvas.height - grid_end_y, default_bg);
+        }
+        if grid_end_y > grid_origin_y {
+            let grid_h = grid_end_y - grid_origin_y;
+            if grid_origin_x > 0 {
+                canvas.fill_rect(0, grid_origin_y, grid_origin_x, grid_h, default_bg);
+            }
+            if canvas.width > grid_end_x {
+                canvas.fill_rect(grid_end_x, grid_origin_y, canvas.width - grid_end_x, grid_h, default_bg);
+            }
+        }
 
         {
             let mut batch = font.begin_frame();
@@ -262,7 +284,16 @@ pub fn render_frame_into(
             }
 
             let row_end_y = (py + cell_h).min(canvas.height);
-            canvas.fill_rect(0, py, canvas.width, row_end_y - py, default_bg);
+            let row_h = row_end_y - py;
+            let grid_end_x = grid_origin_x
+                .saturating_add(ctx.max_visible_cols.saturating_mul(cell_w))
+                .min(canvas.width);
+            if grid_origin_x > 0 {
+                canvas.fill_rect(0, py, grid_origin_x, row_h, default_bg);
+            }
+            if canvas.width > grid_end_x {
+                canvas.fill_rect(grid_end_x, py, canvas.width - grid_end_x, row_h, default_bg);
+            }
             render_row(canvas, &mut batch, &ctx, row, py);
 
             match strip {
@@ -354,6 +385,80 @@ const fn cell_effective_colors(
     (fg, eff_bg)
 }
 
+/// Paints scrollback/live search match highlights in a cold post-pass so normal frames with
+/// `search_matches.is_empty()` incur zero branch or register overhead.
+#[cold]
+fn render_search_highlights(
+    canvas: &mut Canvas<'_>,
+    batch: &mut GlyphBatch<'_>,
+    ctx: &RowRenderContext<'_>,
+    visible_cells: &[Cell],
+    abs_row: usize,
+    py: usize,
+) {
+    let start_idx = ctx.search_matches.partition_point(|m| m.abs_row < abs_row);
+    if start_idx >= ctx.search_matches.len() || ctx.search_matches[start_idx].abs_row != abs_row {
+        return;
+    }
+    let active_bg = Rgb(0xfa, 0xb3, 0x87);
+    let active_fg = Rgb(0x11, 0x11, 0x1b);
+    let passive_bg = Rgb(0x58, 0x5b, 0x70);
+    let passive_fg = Rgb(0xf9, 0xe2, 0xaf);
+
+    for (idx, m) in ctx.search_matches[start_idx..].iter().enumerate() {
+        if m.abs_row != abs_row {
+            break;
+        }
+        let match_idx = start_idx + idx;
+        let is_active = ctx.search_active == Some(match_idx);
+        let (hi_fg, hi_bg) = if is_active {
+            (active_fg, active_bg)
+        } else {
+            (passive_fg, passive_bg)
+        };
+        if m.start_col >= visible_cells.len() {
+            continue;
+        }
+        let end_col = m.end_col.min(visible_cells.len() - 1);
+        let rx = ctx.grid_origin_x + m.start_col * ctx.cell_w;
+        let rw = (end_col - m.start_col + 1)
+            .saturating_mul(ctx.cell_w)
+            .min(ctx.grid_right_x.saturating_sub(rx));
+        canvas.fill_rect(rx, py, rw, ctx.cell_h, hi_bg);
+
+        for (offset, cell) in visible_cells[m.start_col..=end_col].iter().enumerate() {
+            if cell.is_wide_spacer() || cell.is_hidden() || cell.ch == ' ' || cell.ch == '\0' {
+                continue;
+            }
+            let col = m.start_col + offset;
+            let cell_x = ctx.grid_origin_x + col * ctx.cell_w;
+            let span_w = if cell.is_wide() {
+                ctx.cell_w
+                    .saturating_mul(2)
+                    .min(ctx.grid_right_x.saturating_sub(cell_x))
+            } else {
+                ctx.cell_w
+            };
+            let style = GlyphStyle {
+                bold: cell.is_bold(),
+                italic: cell.is_italic(),
+                bold_dx: ctx.bold_dx,
+            };
+            batch.draw_grid_char_styled(
+                canvas,
+                cell_x,
+                py,
+                span_w,
+                ctx.cell_h,
+                cell.ch,
+                hi_fg,
+                Some(hi_bg),
+                style,
+            );
+        }
+    }
+}
+
 /// Paints hovered-URL underlines in a cold post-pass so the hot per-cell glyph loop carries
 /// zero branch or register-pressure overhead on frames without a hovered URL.
 #[cold]
@@ -443,19 +548,31 @@ fn render_row(
         col_limit
     };
 
-    // Pass 1: Coalesced horizontal runs of non-default cell backgrounds & mouse selection.
-    let mut run_start = 0usize;
-    let mut run_bg = ctx.default_bg;
-    for col in 0..row_end_col {
-        let bg = if is_col_selected(col) {
+    // Pass 1: Coalesced horizontal runs covering all visible columns (including default_bg),
+    // eliminating the prior full-row pre-clear double-write.
+    if ctx.max_visible_cols > 0 {
+        let mut run_start = 0usize;
+        let first_bg = if is_col_selected(0) {
             SELECTION_BG
-        } else if let Some(cell) = row_cells.get(col) {
+        } else if let Some(cell) = row_cells.first() {
             cell.bg
         } else {
             ctx.default_bg
         };
-        if bg != run_bg {
-            if run_bg != ctx.default_bg {
+        let mut run_bg = first_bg;
+        for col in 1..ctx.max_visible_cols {
+            let bg = if is_col_selected(col) {
+                SELECTION_BG
+            } else if col < row_end_col {
+                if let Some(cell) = row_cells.get(col) {
+                    cell.bg
+                } else {
+                    ctx.default_bg
+                }
+            } else {
+                ctx.default_bg
+            };
+            if bg != run_bg {
                 canvas.fill_rect(
                     ctx.grid_origin_x + run_start * ctx.cell_w,
                     py,
@@ -463,16 +580,14 @@ fn render_row(
                     ctx.cell_h,
                     run_bg,
                 );
+                run_start = col;
+                run_bg = bg;
             }
-            run_start = col;
-            run_bg = bg;
         }
-    }
-    if run_bg != ctx.default_bg {
         canvas.fill_rect(
             ctx.grid_origin_x + run_start * ctx.cell_w,
             py,
-            (row_end_col - run_start) * ctx.cell_w,
+            (ctx.max_visible_cols - run_start) * ctx.cell_w,
             ctx.cell_h,
             run_bg,
         );
@@ -595,6 +710,11 @@ fn render_row(
         }
     }
 
+    if !ctx.search_matches.is_empty() {
+        let abs_row = term.screen_to_abs_row(row);
+        render_search_highlights(canvas, batch, ctx, &row_cells[..col_limit], abs_row, py);
+    }
+
     if let Some(url_cols) = row_span_cols(ctx.hovered_url_bounds, term, row) {
         render_hovered_url_underline(
             canvas,
@@ -651,6 +771,8 @@ mod tests {
             dirty,
             dirty_topbar: false,
             hovered_url: None,
+            search_matches: &[],
+            search_active: None,
         }
     }
 

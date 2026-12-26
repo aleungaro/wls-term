@@ -1,6 +1,6 @@
-# wls-term v1.15.2 Performance Benchmarks
+# wls-term v1.16.0 Performance Benchmarks
 
-Comprehensive, reproducible release performance measurements for **`wls-term` (Wayland Simple Term) `v1.15.2`** (measured on the identical `v1.13.2` engine baseline inside a standalone compiled `--release` binary with identical production compiler flags and zero `libtest` harness overhead), including same-clock **`v1.13.1 → v1.13.2`** A/B comparisons, **`OSC 8` hyperlink streaming**, and the full **`v1.9.1 → v1.13.2`** progression.
+Comprehensive, reproducible release performance measurements for **`wls-term` (Wayland Simple Term) `v1.16.0`** (runnable anytime via `cargo run --release --features bench -- --bench` or `--bench-mem`, compiled out of default release builds with `0 B` overhead), including same-clock **`v1.13.1 → v1.13.2`** A/B comparisons, **`OSC 8` hyperlink streaming**, and the full **`v1.9.1 → v1.16.0`** progression.
 
 ---
 
@@ -8,7 +8,7 @@ Comprehensive, reproducible release performance measurements for **`wls-term` (W
 
 | Property | Value |
 | :--- | :--- |
-| **Version** | `wls-term v1.15.2` (`v1.13.2` engine baseline) |
+| **Version** | `wls-term v1.16.0` (built-in `--features bench` harness) |
 | **CPU** | Intel(R) Core(TM) i7-9750H @ 2.60 GHz (6 cores / 12 threads, 0.80–4.50 GHz) |
 | **Architecture** | `x86_64` |
 | **Kernel** | `Linux 7.3.4-arch1-Watanare-DHH-Is-A-Fascist-T2-2-t2` |

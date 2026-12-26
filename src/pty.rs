@@ -431,6 +431,11 @@ impl Pty {
         }
     }
 
+    /// Returns the user's cached `$HOME` directory (used for `~` shortening of `OSC 7` / `/proc` CWDs).
+    pub fn home_dir(&self) -> Option<&str> {
+        self.home_dir.as_deref()
+    }
+
     /// Returns the sanitized working directory of the foreground process (or login shell),
     /// with `$HOME` shortened to `~`.
     pub fn working_directory(&mut self) -> Option<String> {
@@ -454,6 +459,52 @@ impl Pty {
             Some(formatted)
         }
     }
+}
+
+/// Blocks `SIGUSR1` on the current thread and returns a non-blocking `O_CLOEXEC` Linux
+/// `signalfd` that becomes readable whenever `SIGUSR1` arrives (used for live config reload).
+pub(crate) fn create_sigusr1_fd() -> io::Result<OwnedFd> {
+    // SAFETY: `sigemptyset`, `sigaddset`, `pthread_sigmask`, and `signalfd` operate on a
+    // stack-allocated `sigset_t`; `signalfd` returns a new owned FD on success (>= 0).
+    unsafe {
+        let mut mask: libc::sigset_t = std::mem::zeroed();
+        if libc::sigemptyset(&mut mask) != 0 || libc::sigaddset(&mut mask, libc::SIGUSR1) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let rc = libc::pthread_sigmask(libc::SIG_BLOCK, &mask, ptr::null_mut());
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        let fd = libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedFd::from_raw_fd(fd))
+    }
+}
+
+/// Drains all pending `signalfd_siginfo` records from a non-blocking `signalfd`, returning
+/// `true` if at least one signal was read.
+pub(crate) fn drain_signalfd(fd: BorrowedFd<'_>) -> bool {
+    let mut got_any = false;
+    // SAFETY: `signalfd_siginfo` is a plain C struct read from a valid open `signalfd`.
+    unsafe {
+        let mut info: libc::signalfd_siginfo = std::mem::zeroed();
+        let size = size_of::<libc::signalfd_siginfo>();
+        loop {
+            let n = libc::read(
+                fd.as_raw_fd(),
+                (&mut info as *mut libc::signalfd_siginfo).cast::<libc::c_void>(),
+                size,
+            );
+            if n == size as isize {
+                got_any = true;
+            } else {
+                break;
+            }
+        }
+    }
+    got_any
 }
 
 /// Enables `O_NONBLOCK` on an open file descriptor while preserving existing status flags.

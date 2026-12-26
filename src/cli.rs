@@ -183,6 +183,7 @@ where
         None if load_default_config => load_config_file(None)?,
         None => AppConfig::default(),
     };
+    cfg.config_path = explicit_config;
 
     // Pass 2: Apply CLI flags so command-line options always override the config file.
     let mut iter = collected.iter().map(String::as_str);

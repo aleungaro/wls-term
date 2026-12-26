@@ -1,3 +1,5 @@
+#[cfg(feature = "bench")]
+mod bench;
 mod cli;
 mod clipboard;
 mod config;
@@ -23,7 +25,7 @@ use smithay_client_toolkit::{
     output::OutputState,
     primary_selection::PrimarySelectionManagerState,
     reexports::{
-        calloop::{EventLoop, Interest, PostAction},
+        calloop::{EventLoop, Interest, Mode, PostAction, generic::Generic},
         calloop_wayland_source::WaylandSource,
         client::{Connection, globals::registry_queue_init},
         csd_frame::{WindowManagerCapabilities, WindowState},
@@ -53,6 +55,18 @@ use wayland::{
 };
 
 fn main() {
+    #[cfg(feature = "bench")]
+    {
+        let args: Vec<String> = env::args().skip(1).collect();
+        if args.iter().any(|a| a == "--bench" || a == "--bench-mem") {
+            let mem_only = args.iter().any(|a| a == "--bench-mem");
+            if let Err(err) = bench::run_bench(mem_only) {
+                eprintln!("{APP_NAME}: bench error: {err}");
+                process::exit(1);
+            }
+            return;
+        }
+    }
     let cfg = cli::parse_cli_or_exit();
     if let Err(err) = run(cfg) {
         eprintln!("{APP_NAME}: {err}");
@@ -149,6 +163,18 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         )
         .map_err(|e| format!("failed to register PTY fd in event loop: {e}"))?;
 
+    if let Ok(sigusr1_fd) = pty::create_sigusr1_fd() {
+        let _ = loop_handle.insert_source(
+            Generic::new(sigusr1_fd, Interest::READ, Mode::Level),
+            |_readiness, fd, app| {
+                if pty::drain_signalfd(std::os::fd::AsFd::as_fd(&**fd)) {
+                    app.reload_config();
+                }
+                Ok(PostAction::Continue)
+            },
+        );
+    }
+
     let initial_cwd = if cfg.topbar {
         pty.working_directory()
     } else {
@@ -207,6 +233,9 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         show_topbar: cfg.topbar,
         pinned_title: cfg.title,
         osc_title: None,
+        osc_cwd: None,
+        config_path: cfg.config_path,
+        search: None,
         configured: false,
         dirty: true,
         force_full_redraw: true,

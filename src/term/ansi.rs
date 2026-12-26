@@ -1318,6 +1318,24 @@ impl Perform for Terminal {
                     }
                 }
             }
+            b"7" => {
+                if params.len() < 2 || params[1].is_empty() {
+                    if self.osc_cwd.is_some() {
+                        self.osc_cwd = None;
+                        self.osc_cwd_dirty = true;
+                        self.clean_reset = false;
+                    }
+                } else if let Ok(raw) = std::str::from_utf8(params[1]) {
+                    let local_host = std::fs::read_to_string("/proc/sys/kernel/hostname")
+                        .ok()
+                        .map(|h| h.trim().to_string());
+                    if let Some(path) = parse_osc7_file_uri(raw, local_host.as_deref()) {
+                        self.osc_cwd = Some(Box::new(path));
+                        self.osc_cwd_dirty = true;
+                        self.clean_reset = false;
+                    }
+                }
+            }
             b"8" => self.handle_osc_8(params),
             b"52" => self.handle_osc_52(params),
             _ => {}
@@ -1930,5 +1948,61 @@ impl Perform for Terminal {
             }
             _ => {}
         }
+    }
+}
+
+/// Parses an `OSC 7` `file://[host]/path` URI into a validated local filesystem path.
+/// Accepts empty host, `localhost` (ASCII case-insensitive), or a host matching `local_host`.
+pub(crate) fn parse_osc7_file_uri(raw: &str, local_host: Option<&str>) -> Option<String> {
+    const MAX_OSC7_URI_BYTES: usize = 4096;
+    if raw.len() > MAX_OSC7_URI_BYTES {
+        return None;
+    }
+    let rest = raw.strip_prefix("file://")?;
+    let slash_idx = rest.find('/')?;
+    let host = &rest[..slash_idx];
+    let host_ok = host.is_empty()
+        || host.eq_ignore_ascii_case("localhost")
+        || local_host.is_some_and(|lh| !lh.is_empty() && host.eq_ignore_ascii_case(lh));
+    if !host_ok {
+        return None;
+    }
+    let encoded_path = &rest[slash_idx..];
+    let decoded = percent_decode_uri_path(encoded_path)?;
+    if !decoded.starts_with('/') || decoded.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    Some(decoded)
+}
+
+/// Percent-decodes a URI path (`%XX` -> byte) and validates UTF-8.
+pub(crate) fn percent_decode_uri_path(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_nibble(bytes[i + 1])?;
+            let lo = hex_nibble(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+#[inline]
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }

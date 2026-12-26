@@ -32,8 +32,14 @@ impl Pt {
     }
 }
 
-/// Rasterizes a single `GlyphId` from `face` at pixel size `px` using exact analytic area coverage.
-pub fn rasterize_glyph(face: &Face<'_>, glyph_id: GlyphId, px: f32) -> RasterizedGlyph {
+/// Rasterizes a single `GlyphId` from `face` at pixel size `px` using exact analytic area coverage,
+/// reusing `scratch` to avoid per-glyph heap allocations.
+pub fn rasterize_glyph_with_scratch(
+    face: &Face<'_>,
+    glyph_id: GlyphId,
+    px: f32,
+    scratch: &mut Vec<f32>,
+) -> RasterizedGlyph {
     if !px.is_finite() || px <= 0.0 {
         return empty_glyph();
     }
@@ -55,7 +61,7 @@ pub fn rasterize_glyph(face: &Face<'_>, glyph_id: GlyphId, px: f32) -> Rasterize
         return empty_glyph();
     }
 
-    let mut builder = CoverageBuilder::new(width, height, scale, x_min_px, y_max_px);
+    let mut builder = CoverageBuilder::new(width, height, scale, x_min_px, y_max_px, scratch);
     if face.outline_glyph(glyph_id, &mut builder).is_none() {
         return empty_glyph();
     }
@@ -79,7 +85,7 @@ pub(crate) fn empty_glyph() -> RasterizedGlyph {
     }
 }
 
-struct CoverageBuilder {
+struct CoverageBuilder<'a> {
     width: usize,
     height: usize,
     stride: usize,
@@ -89,12 +95,22 @@ struct CoverageBuilder {
     start: Pt,
     curr: Pt,
     ops: usize,
-    accum: Vec<f32>,
+    accum: &'a mut Vec<f32>,
 }
 
-impl CoverageBuilder {
-    fn new(width: usize, height: usize, scale: f32, x_min_px: f32, y_max_px: f32) -> Self {
+impl<'a> CoverageBuilder<'a> {
+    fn new(
+        width: usize,
+        height: usize,
+        scale: f32,
+        x_min_px: f32,
+        y_max_px: f32,
+        scratch: &'a mut Vec<f32>,
+    ) -> Self {
         let stride = width + 1;
+        let need = stride * height;
+        scratch.clear();
+        scratch.resize(need, 0.0);
         Self {
             width,
             height,
@@ -105,7 +121,7 @@ impl CoverageBuilder {
             start: Pt { x: 0.0, y: 0.0 },
             curr: Pt { x: 0.0, y: 0.0 },
             ops: 0,
-            accum: vec![0.0; stride * height],
+            accum: scratch,
         }
     }
 
@@ -271,7 +287,7 @@ impl CoverageBuilder {
     }
 }
 
-impl OutlineBuilder for CoverageBuilder {
+impl OutlineBuilder for CoverageBuilder<'_> {
     fn move_to(&mut self, x: f32, y: f32) {
         if !self.consume_op() {
             return;
@@ -339,7 +355,8 @@ mod tests {
 
     #[test]
     fn coverage_builder_caps_outline_ops() {
-        let mut builder = CoverageBuilder::new(32, 32, 1.0, 0.0, 32.0);
+        let mut scratch = Vec::new();
+        let mut builder = CoverageBuilder::new(32, 32, 1.0, 0.0, 32.0, &mut scratch);
         builder.move_to(0.0, 0.0);
         for i in 0..10_000 {
             let x = (i % 32) as f32;
@@ -357,7 +374,8 @@ mod tests {
 
     #[test]
     fn coverage_builder_ignores_nan_and_inf_coordinates() {
-        let mut builder = CoverageBuilder::new(16, 16, 1.0, 0.0, 16.0);
+        let mut scratch = Vec::new();
+        let mut builder = CoverageBuilder::new(16, 16, 1.0, 0.0, 16.0, &mut scratch);
         builder.move_to(f32::NAN, 4.0);
         builder.line_to(8.0, f32::INFINITY);
         builder.quad_to(f32::NEG_INFINITY, 2.0, 4.0, f32::NAN);
