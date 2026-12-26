@@ -251,7 +251,13 @@ impl Pty {
                 }
 
                 libc::execvpe(prog_c.as_ptr(), argv.as_ptr(), envp.as_ptr());
-                libc::_exit(1);
+                let err = *libc::__errno_location();
+                let code = if err == libc::ENOENT || err == libc::ENOTDIR {
+                    127
+                } else {
+                    126
+                };
+                libc::_exit(code);
             }
         }
 
@@ -690,7 +696,11 @@ fn find_process_in_pgrp(
         let Ok(pid) = pid_str.parse::<libc::pid_t>() else {
             continue;
         };
-        let Ok(stat) = fs::read_to_string(format!("/proc/{pid_str}/stat")) else {
+        let mut buf = [0u8; 48];
+        let Some(proc_stat) = format_proc_path(&mut buf, pid, b"/stat") else {
+            continue;
+        };
+        let Ok(stat) = fs::read_to_string(proc_stat) else {
             continue;
         };
         let Some((comm, pgrp, sid)) = parse_proc_stat(&stat) else {

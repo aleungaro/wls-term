@@ -1,5 +1,7 @@
 use std::collections::HashMap;
-use std::fs;
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers};
@@ -30,14 +32,25 @@ impl DeadKeyComposer {
                     .map(|h| Path::new(&h).join(".XCompose"))
             })
         {
-            if let Ok(bytes) = fs::read(&path) {
-                let capped = if bytes.len() > 65_536 {
-                    &bytes[..65_536]
-                } else {
-                    &bytes[..]
-                };
-                if let Ok(text) = std::str::from_utf8(capped) {
-                    overrides = Self::parse_xcompose(text);
+            if let Ok(file) = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY)
+                .open(&path)
+            {
+                if file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+                    let mut bytes = Vec::new();
+                    if file.take(65_536).read_to_end(&mut bytes).is_ok() {
+                        while !bytes.is_empty() && std::str::from_utf8(&bytes).is_err() {
+                            if bytes.len() <= 4 {
+                                bytes.clear();
+                                break;
+                            }
+                            bytes.pop();
+                        }
+                        if let Ok(text) = std::str::from_utf8(&bytes) {
+                            overrides = Self::parse_xcompose(text);
+                        }
+                    }
                 }
             }
         }
@@ -117,6 +130,14 @@ impl DeadKeyComposer {
                 self.pending = Some(keysym);
                 return ComposeResult::Consumed;
             }
+            if let (Some(dch), Some(bch)) = (dead_fallback_char(dead), keysym.key_char()) {
+                if !bch.is_control() {
+                    let mut s = String::with_capacity(dch.len_utf8() + bch.len_utf8());
+                    s.push(dch);
+                    s.push(bch);
+                    return ComposeResult::Composed(s);
+                }
+            }
             return ComposeResult::PassThrough;
         }
         if is_dead_key(keysym) {
@@ -139,6 +160,18 @@ fn is_dead_key(keysym: Keysym) -> bool {
     )
 }
 
+fn dead_fallback_char(keysym: Keysym) -> Option<char> {
+    match keysym {
+        Keysym::dead_acute => Some('\''),
+        Keysym::dead_grave => Some('`'),
+        Keysym::dead_circumflex => Some('^'),
+        Keysym::dead_tilde => Some('~'),
+        Keysym::dead_diaeresis => Some('"'),
+        Keysym::dead_cedilla => Some(','),
+        _ => None,
+    }
+}
+
 fn is_modifier_keysym(keysym: Keysym) -> bool {
     matches!(
         keysym,
@@ -153,7 +186,11 @@ fn is_modifier_keysym(keysym: Keysym) -> bool {
             | Keysym::Meta_L
             | Keysym::Meta_R
             | Keysym::ISO_Level3_Shift
+            | Keysym::ISO_Level5_Shift
+            | Keysym::Mode_switch
             | Keysym::Caps_Lock
+            | Keysym::Num_Lock
+            | Keysym::Scroll_Lock
     )
 }
 

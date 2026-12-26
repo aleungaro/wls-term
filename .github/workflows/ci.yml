@@ -48,12 +48,14 @@ jobs:
 
           CARGO_VERSION="$(awk -F'"' '/^\[package\]/{p=1} p && /^version = /{print $2; exit}' Cargo.toml)"
           PKGBUILD_VERSION="$(awk -F'=' '/^pkgver=/{print $2; exit}' extra/PKGBUILD)"
-          if [[ -z "$CARGO_VERSION" || -z "$PKGBUILD_VERSION" ]]; then
-            echo "Failed to parse version from Cargo.toml ('$CARGO_VERSION') or extra/PKGBUILD ('$PKGBUILD_VERSION')" >&2
+          SRCINFO_VERSION="$(awk -F' = ' '/^[[:space:]]*pkgver = /{print $2; exit}' extra/.SRCINFO)"
+          MAN_VERSION="$(awk -F'"' '/^\.TH WLS-TERM /{print $4; exit}' extra/wls-term.1)"
+          if [[ -z "$CARGO_VERSION" || -z "$PKGBUILD_VERSION" || -z "$SRCINFO_VERSION" ]]; then
+            echo "Failed to parse version from Cargo.toml ('$CARGO_VERSION'), extra/PKGBUILD ('$PKGBUILD_VERSION'), or extra/.SRCINFO ('$SRCINFO_VERSION')" >&2
             exit 1
           fi
-          if [[ "$CARGO_VERSION" != "$PKGBUILD_VERSION" ]]; then
-            echo "Version mismatch: Cargo.toml='$CARGO_VERSION' vs extra/PKGBUILD='$PKGBUILD_VERSION'" >&2
+          if [[ "$CARGO_VERSION" != "$PKGBUILD_VERSION" || "$CARGO_VERSION" != "$SRCINFO_VERSION" || "wls-term $CARGO_VERSION" != "$MAN_VERSION" ]]; then
+            echo "Version mismatch: Cargo.toml='$CARGO_VERSION' PKGBUILD='$PKGBUILD_VERSION' SRCINFO='$SRCINFO_VERSION' MAN='$MAN_VERSION'" >&2
             exit 1
           fi
 

@@ -41,6 +41,15 @@ wls-term --no-topbar --app-id wls-term-float -e btop
 wls-term -- nvim README.md
 ```
 
+Part of the **Wayland Simple (`wls`)** suite alongside [wls-wm](https://github.com/aleungaro/wls-wm) (Wayland Simple Window Manager) and [wls-topbar](https://github.com/aleungaro/wls-topbar) (Wayland Simple Topbar).
+
+Example `~/.config/wls-wm/config.conf` integration:
+
+```ini
+bind = Mod+Return, spawn wls-term
+rule = app_id:wls-term-float, floating=true, width=960px, height=600px
+```
+
 Example `~/.config/niri/config.kdl` integration:
 
 ```kdl

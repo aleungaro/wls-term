@@ -1,4 +1,4 @@
-.TH WLS-TERM 1 "2026-12-14" "wls-term 1.14.0" "User Commands"
+.TH WLS-TERM 1 "2026-12-26" "wls-term 1.15.2" "User Commands"
 .SH NAME
 wls-term \- Wayland Simple Term, a minimal native Wayland terminal emulator
 .SH SYNOPSIS
@@ -107,8 +107,11 @@ Inner logical pixel padding, \fB0\fR to \fB64\fR (default: \fB8\fR).
 .B Ctrl+Shift+C
 Copy selected text to the Wayland clipboard.
 .TP
-.BR Ctrl+Shift+V " / " "Middle Click"
+.B Ctrl+Shift+V
 Paste from the Wayland clipboard.
+.TP
+.B Middle Click
+Paste from the Wayland primary selection.
 .TP
 .BR Ctrl+Shift+= " / " Ctrl+Shift+- " / " Ctrl+Shift+0
 Zoom in, zoom out, or reset font size.
@@ -142,7 +145,13 @@ TrueType font file path; overrides the \fBfont\fR config key and system lookup.
 .B XDG_CONFIG_HOME
 Overrides the default \fI~/.config\fR directory for the config file.
 .TP
+.B XCOMPOSEFILE
+Custom Compose table path for dead-key composition (defaults to \fI~/.XCompose\fR).
+.TP
 .B WAYLAND_DISPLAY
 Wayland compositor socket name.
+.SH SEE ALSO
+.BR wls-wm (1),
+.BR wls-topbar (1)
 .SH LICENSE
 MIT License.

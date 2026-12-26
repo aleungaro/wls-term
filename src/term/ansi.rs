@@ -1274,7 +1274,14 @@ impl Perform for Terminal {
         };
         match cmd {
             b"0" | b"2" if params.len() >= 2 => {
-                if let Ok(title) = std::str::from_utf8(params[1]) {
+                let mut joined = Vec::new();
+                for (idx, part) in params[1..].iter().enumerate() {
+                    if idx > 0 {
+                        joined.push(b';');
+                    }
+                    joined.extend_from_slice(part);
+                }
+                if let Ok(title) = std::str::from_utf8(&joined) {
                     let clean = sanitize_label(title);
                     if clean.is_empty() {
                         self.osc_title = None;
@@ -1301,12 +1308,12 @@ impl Perform for Terminal {
                         continue;
                     }
                     if let Ok(idx_str) = std::str::from_utf8(pair[0]) {
-                        if let Ok(idx) = idx_str.parse::<usize>() {
-                            if idx < self.palette.len() {
-                                let spec = format_osc_rgb(self.palette[idx]);
-                                let reply = format!("\x1b]4;{idx};{spec}\x1b\\");
-                                self.queue_reply(reply.as_bytes());
-                            }
+                        if let Ok(idx) = idx_str.parse::<u8>() {
+                            let rgb =
+                                super::color::ansi_256_to_rgb_with_palette(idx, &self.palette);
+                            let spec = format_osc_rgb(rgb);
+                            let reply = format!("\x1b]4;{idx};{spec}\x1b\\");
+                            self.queue_reply(reply.as_bytes());
                         }
                     }
                 }

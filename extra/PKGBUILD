@@ -1,6 +1,6 @@
 # Maintainer: ungaro <aleungaro@gmail.com>
 pkgname=wls-term
-pkgver=1.15.1
+pkgver=1.15.2
 pkgrel=1
 pkgdesc='Wayland Simple Term — minimal, lightweight native Wayland terminal emulator'
 arch=('x86_64' 'aarch64')

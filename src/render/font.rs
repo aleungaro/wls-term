@@ -36,6 +36,7 @@ const FC_MATCH_PATHS: &[&str] = &[
     "/usr/bin/fc-match",
     "/usr/local/bin/fc-match",
     "/bin/fc-match",
+    "/run/current-system/sw/bin/fc-match",
 ];
 const FC_MATCH_MAX_OUTPUT_BYTES: usize = 4096;
 const FC_MATCH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -804,12 +805,18 @@ fn load_primary_font(config_font_path: Option<&str>) -> Result<(MappedFont, bool
         "/usr/share/fonts/TTF/MesloLGSNerdFontMono-Regular.ttf",
         "/usr/share/fonts/TTF/JetBrainsMonoNerdFontMono-Regular.ttf",
         "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
         "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
         "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
     ];
 
     for path in candidates {
-        if let Some(mapped) = MappedFont::open(path) {
+        if let Some(mapped) =
+            MappedFont::open(path).filter(|m| Face::parse(m.as_bytes(), 0).is_ok())
+        {
             return Ok((mapped, is_fallback_font_path(path)));
         }
     }

@@ -189,6 +189,7 @@ impl App {
         self.focused = false;
         self.last_serial = 0;
         self.modifiers = Modifiers::default();
+        self.composer.reset();
         self.refresh_hovered_url();
         self.dirty = true;
     }

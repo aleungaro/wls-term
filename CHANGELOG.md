@@ -2,6 +2,14 @@
 
 Notable highlights for each release of **wls-term** (formerly `niri-term`).
 
+## v1.15.2 (2026-12-26)
+- **Tier 1 Hardening, Input & VT Fixes:**
+  - Hardened `DeadKeyComposer::load_default()` with non-blocking regular-file `OpenOptions` (`O_NONBLOCK | O_CLOEXEC | O_NOCTTY`), 64 KiB cap, and UTF-8-safe truncation; added unmapped dead-key fallback (e.g. `~/` and `'s` on US-Intl); added `Num_Lock`/`Scroll_Lock`/`ISO_Level5_Shift`/`Mode_switch` to `is_modifier_keysym()`; reset composer in `release_keyboard_for_seat()`.
+  - Rejoined `params[1..]` with `;` for `OSC 0`/`OSC 2` titles and answered `OSC 4` color queries for indices `16..=255`.
+  - Returned POSIX `127`/`126` on `execvpe` failure and used `format_proc_path` in `find_process_in_pgrp()`.
+  - Unified multi-distro primary font paths with `Face::parse` validation and added NixOS `fc-match` path.
+  - Updated `README.md`, `BENCHMARKS.md`, and `extra/wls-term.1` with `wls-wm`/`wls-topbar` integration, `XCOMPOSEFILE`, and accurate middle-click primary-selection docs; added `.SRCINFO`/manpage version checks and `cargo clippy` to CI.
+
 ## v1.15.1 (2026-12-19)
 - **Phase 3 Release Checksum Automation:** Updated `.github/workflows/release.yml` to compute the real tag-tarball SHA-256 checksum and attach an AUR-ready `PKGBUILD` to GitHub Releases.
 
