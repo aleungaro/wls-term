@@ -524,6 +524,16 @@ impl Terminal {
                 );
             }
         }
+        if self.grapheme_store.is_some() {
+            self.shift_graphemes_right_in_row(
+                cy,
+                cx,
+                count,
+                cleared_prev_wide,
+                cleared_cx_spacer,
+                cleared_last_wide,
+            );
+        }
         self.mark_live_row_dirty(cy);
     }
 
@@ -580,6 +590,9 @@ impl Terminal {
             } else if self.hyperlink_max_cell_key > Self::pack_cell_key(prev_mono, prev_col + 1) {
                 self.clear_hyperlink_range_budgeted(prev_mono, prev_col + 1, prev_col + 1);
             }
+            if self.grapheme_store.is_some() {
+                self.clear_grapheme_cell_cold(prev_row, prev_col + 1);
+            }
             self.mark_live_row_dirty(prev_row);
             if prev_col + 2 < self.cols {
                 self.cursor_x = prev_col + 2;
@@ -591,6 +604,10 @@ impl Terminal {
             self.grapheme.width = 2;
         } else if self.auto_wrap {
             self.clean_reset = false;
+            let moved_cluster = self
+                .grapheme_store
+                .as_deref_mut()
+                .and_then(|g| g.take_cell(prev_mono, prev_col));
             let mut wrap_blank = self.blank_cell();
             wrap_blank.flags |= CELL_WIDE_SPACER | CELL_WRAP;
             self.row_cells_mut(prev_row)[prev_col] = wrap_blank;
@@ -627,6 +644,15 @@ impl Terminal {
             };
             let next_abs = self.scrollback.len() + next_row;
             let next_mono = self.abs_to_mono_row(next_abs);
+            if self.grapheme_store.is_some() {
+                self.clear_grapheme_range_live(next_row, 0, 1);
+            }
+            if let Some(cluster) = moved_cluster {
+                let store = self
+                    .grapheme_store
+                    .get_or_insert_with(|| Box::new(super::GraphemeOverflowStore::default()));
+                store.insert_cell(next_mono, 0, cluster);
+            }
             if let Some(url) = existing_url {
                 if self.hyperlink_max_cell_key > Self::pack_cell_key(next_mono, 0) {
                     self.clear_hyperlink_range_budgeted(next_mono, 0, 1);
@@ -688,6 +714,9 @@ impl Terminal {
             if self.hyperlink_max_cell_key > Self::pack_cell_key(prev_mono, prev_col + 1) {
                 self.clear_hyperlink_range_budgeted(prev_mono, prev_col + 1, prev_col + 1);
             }
+        }
+        if cleared_spacer && self.grapheme_store.is_some() {
+            self.clear_grapheme_cell_cold(prev_row, prev_col + 1);
         }
         self.cursor_x = (prev_col + 1).min(self.cols - 1);
         self.wrap_next = false;
@@ -1001,6 +1030,9 @@ impl Terminal {
                     if self.hyperlink_max_cell_key > Self::pack_cell_key(wrap_mono, last_col) {
                         self.clear_hyperlink_range_budgeted(wrap_mono, last_col, last_col);
                     }
+                }
+                if self.grapheme_store.is_some() {
+                    self.clear_grapheme_cell_cold(wrap_y, last_col);
                 }
                 self.mark_live_row_dirty(wrap_y);
                 self.cursor_x = 0;
@@ -1373,10 +1405,16 @@ impl Perform for Terminal {
                         self.clean_reset = false;
                     }
                 } else if let Ok(raw) = std::str::from_utf8(params[1]) {
-                    let local_host = std::fs::read_to_string("/proc/sys/kernel/hostname")
-                        .ok()
-                        .map(|h| h.trim().to_string());
-                    if let Some(path) = parse_osc7_file_uri(raw, local_host.as_deref()) {
+                    let host_needs_lookup = raw
+                        .strip_prefix("file://")
+                        .and_then(|rest| rest.find('/').map(|idx| &rest[..idx]))
+                        .is_some_and(|h| !h.is_empty() && !h.eq_ignore_ascii_case("localhost"));
+                    let local_host = if host_needs_lookup {
+                        cached_local_hostname()
+                    } else {
+                        None
+                    };
+                    if let Some(path) = parse_osc7_file_uri(raw, local_host) {
                         self.osc_cwd = Some(Box::new(path));
                         self.osc_cwd_dirty = true;
                         self.clean_reset = false;
@@ -1923,6 +1961,15 @@ impl Perform for Terminal {
                         );
                     }
                 }
+                if self.grapheme_store.is_some() {
+                    self.shift_graphemes_left_in_row(
+                        cy,
+                        cx,
+                        count,
+                        cleared_prev_wide,
+                        cleared_next_wide,
+                    );
+                }
                 self.mark_live_row_dirty(cy);
             }
             '@' => {
@@ -2025,6 +2072,19 @@ impl Perform for Terminal {
             _ => {}
         }
     }
+}
+
+/// Reads and caches `/proc/sys/kernel/hostname` at most once per process for `OSC 7` host checks.
+fn cached_local_hostname() -> Option<&'static str> {
+    static HOSTNAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HOSTNAME
+        .get_or_init(|| {
+            std::fs::read_to_string("/proc/sys/kernel/hostname")
+                .ok()
+                .map(|h| h.trim().to_string())
+                .filter(|h| !h.is_empty())
+        })
+        .as_deref()
 }
 
 /// Parses an `OSC 7` `file://[host]/path` URI into a validated local filesystem path.

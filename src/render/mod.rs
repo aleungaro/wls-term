@@ -794,7 +794,11 @@ fn render_ime_preedit(
 
     for ch in preedit.text.chars() {
         let ch_len = ch.len_utf8();
-        let w = crate::term::unicode::char_width(ch).max(1);
+        let w = crate::term::unicode::char_width(ch);
+        if w == 0 {
+            byte_off += ch_len;
+            continue;
+        }
         if col >= ctx.max_visible_cols {
             break;
         }

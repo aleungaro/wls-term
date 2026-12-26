@@ -6,7 +6,7 @@ mod parser;
 mod tests;
 pub mod unicode;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
 
 use crate::clipboard::Selection;
@@ -50,7 +50,7 @@ pub(crate) const MAX_GRAPHEME_CLUSTER_BYTES: usize = 64;
 /// `size_of::<Cell>() == 12` and allocating zero bytes on pure ASCII/single-codepoint text.
 #[derive(Default)]
 pub(crate) struct GraphemeOverflowStore {
-    pub(crate) entries: HashMap<(u64, u16), Box<str>>,
+    pub(crate) entries: BTreeMap<(u64, u16), Box<str>>,
 }
 
 /// Sparse cell span carrying an `OSC 8` hyperlink ID (keeps `size_of::<Cell>() == 12`).
@@ -1197,6 +1197,9 @@ impl Terminal {
                     self.clear_hyperlink_range_budgeted(mono_row, partner_col, partner_col);
                 }
             }
+            if self.grapheme_store.is_some() {
+                self.clear_grapheme_cell_cold(live_row, partner_col);
+            }
         }
     }
 
@@ -1254,11 +1257,12 @@ impl Terminal {
             }
         } else if self.is_alt_screen() && row_offset > 0 {
             let mono_top = self.abs_to_mono_row(self.scrollback.len());
-            self.shift_hyperlinks_scroll_up(
-                mono_top,
-                mono_top.saturating_add(self.rows.saturating_sub(1) as u64),
-                row_offset.min(self.rows),
-            );
+            let mono_bot = mono_top.saturating_add(self.rows.saturating_sub(1) as u64);
+            let shift_rows = row_offset.min(self.rows);
+            self.shift_hyperlinks_scroll_up(mono_top, mono_bot, shift_rows);
+            if let Some(ref mut gstore) = self.grapheme_store {
+                let _ = gstore.shift_scroll_up(mono_top, mono_bot, shift_rows);
+            }
         }
 
         let mut new_cells = vec![empty; cell_count];
@@ -1273,11 +1277,14 @@ impl Terminal {
             // Avoid leaving an orphaned wide lead cell at the clipped right edge.
             if copy_cols < old_cols && copy_cols > 0 && new_cells[dst + copy_cols - 1].is_wide() {
                 new_cells[dst + copy_cols - 1] = empty;
-                if self.hyperlink_max_cell_key != 0 {
-                    let mono_row = self.abs_to_mono_row(hist_len + r);
-                    if self.hyperlink_max_cell_key > Self::pack_cell_key(mono_row, copy_cols - 1) {
-                        self.clear_hyperlink_range_mono(mono_row, copy_cols - 1, copy_cols - 1);
-                    }
+                let mono_row = self.abs_to_mono_row(hist_len + r);
+                if self.hyperlink_max_cell_key != 0
+                    && self.hyperlink_max_cell_key > Self::pack_cell_key(mono_row, copy_cols - 1)
+                {
+                    self.clear_hyperlink_range_mono(mono_row, copy_cols - 1, copy_cols - 1);
+                }
+                if let Some(ref mut gstore) = self.grapheme_store {
+                    gstore.clear_cell(mono_row, copy_cols - 1);
                 }
             }
         }
@@ -1322,14 +1329,18 @@ impl Terminal {
                         && resized[dst + saved_copy_cols - 1].is_wide()
                     {
                         resized[dst + saved_copy_cols - 1] = empty;
+                        let mono_row = mono_live_start.saturating_add(r as u64);
                         if let Some(ref mut store) = saved.hyperlink_store {
                             let _ = store.clear_range(
                                 saved.active_hyperlink,
-                                mono_live_start.saturating_add(r as u64),
+                                mono_row,
                                 saved_copy_cols - 1,
                                 saved_copy_cols - 1,
                                 None,
                             );
+                        }
+                        if let Some(ref mut gstore) = saved.grapheme_store {
+                            gstore.clear_cell(mono_row, saved_copy_cols - 1);
                         }
                     }
                 }
@@ -1715,12 +1726,15 @@ impl Terminal {
                 }
                 if self.grapheme_store.is_some() {
                     let mono_top = self.abs_to_mono_row(self.scrollback.len());
-                    if let Some(ref mut gstore) = self.grapheme_store {
+                    let work = self.grapheme_store.as_deref_mut().map_or(0, |gstore| {
                         gstore.shift_scroll_up(
                             mono_top,
                             mono_top.saturating_add((self.rows - 1) as u64),
                             count,
-                        );
+                        )
+                    });
+                    if work > 0 {
+                        self.grid_op_budget = self.grid_op_budget.saturating_sub(work);
                     }
                 }
             }
@@ -1749,8 +1763,12 @@ impl Terminal {
             let hist_len = self.scrollback.len();
             let mono_top = self.abs_to_mono_row(hist_len + top);
             let mono_bot = self.abs_to_mono_row(hist_len + bottom);
-            if let Some(ref mut gstore) = self.grapheme_store {
-                gstore.shift_scroll_up(mono_top, mono_bot, count);
+            let work = self
+                .grapheme_store
+                .as_deref_mut()
+                .map_or(0, |gstore| gstore.shift_scroll_up(mono_top, mono_bot, count));
+            if work > 0 {
+                self.grid_op_budget = self.grid_op_budget.saturating_sub(work);
             }
         }
         for r in top..=bottom {
@@ -1814,12 +1832,15 @@ impl Terminal {
             }
             if self.grapheme_store.is_some() {
                 let mono_top = self.abs_to_mono_row(self.scrollback.len());
-                if let Some(ref mut gstore) = self.grapheme_store {
+                let work = self.grapheme_store.as_deref_mut().map_or(0, |gstore| {
                     gstore.shift_scroll_down(
                         mono_top,
                         mono_top.saturating_add((self.rows - 1) as u64),
                         count,
-                    );
+                    )
+                });
+                if work > 0 {
+                    self.grid_op_budget = self.grid_op_budget.saturating_sub(work);
                 }
             }
             self.mark_all_dirty();
@@ -1848,8 +1869,11 @@ impl Terminal {
             let hist_len = self.scrollback.len();
             let mono_top = self.abs_to_mono_row(hist_len + top);
             let mono_bot = self.abs_to_mono_row(hist_len + bottom);
-            if let Some(ref mut gstore) = self.grapheme_store {
-                gstore.shift_scroll_down(mono_top, mono_bot, count);
+            let work = self.grapheme_store.as_deref_mut().map_or(0, |gstore| {
+                gstore.shift_scroll_down(mono_top, mono_bot, count)
+            });
+            if work > 0 {
+                self.grid_op_budget = self.grid_op_budget.saturating_sub(work);
             }
         }
         for r in top..=bottom {

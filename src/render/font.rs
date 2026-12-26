@@ -27,25 +27,40 @@ const ASCII_COUNT: usize = 95; // Printable ASCII 0x20..=0x7E
 const FALLBACK_FONT_PATH: &str = "/usr/share/fonts/noto/NotoSansMono-Regular.ttf";
 /// Maximum lazily-mapped fallback fonts in the multi-font chain to keep RSS bounded.
 const MAX_FALLBACK_FONTS: usize = 6;
-/// Multi-font fallback chain covering broad Unicode monospace, symbols/math, and CJK.
-/// Lazily memory-mapped on the first missing glyph (0 startup cost and 0 idle RSS).
-const FALLBACK_FONT_PATHS: &[&str] = &[
-    FALLBACK_FONT_PATH,
-    "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
-    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-    "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
-    "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-    "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
-    "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
-    "/usr/share/fonts/TTF/DejaVuSans.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    "/usr/share/fonts/gnu-free/FreeMono.otf",
-    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/noto/NotoSansCJK-Regular.ttc",
+/// Hard aggregate heap cap for fallback fonts that cannot be safely mmap'd (e.g. overlayfs/tmpfs/NFS).
+const MAX_OWNED_FALLBACK_BYTES: usize = 8 * 1024 * 1024;
+/// Role-grouped fallback font chain: picks at most one installed font per role group so
+/// abundant Latin monospace fonts can never starve Symbols or CJK coverage.
+const FALLBACK_FONT_GROUPS: &[&[&str]] = &[
+    &[
+        FALLBACK_FONT_PATH,
+        "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+    ],
+    &[
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+        "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    ],
+    &[
+        "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+    ],
+    &[
+        "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+    ],
+    &[
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/gnu-free/FreeMono.otf",
+    ],
+    &[
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto/NotoSansCJK-Regular.ttc",
+    ],
 ];
 const FC_MATCH_PATHS: &[&str] = &[
     "/usr/bin/fc-match",
@@ -71,9 +86,9 @@ pub struct GlyphStyle {
 pub struct GlyphBatch<'a> {
     primary_bytes: &'a [u8],
     primary_face: Option<Face<'a>>,
-    primary_path: Option<&'a str>,
+    primary_file_id: (u64, u64),
     fallbacks: &'a OnceCell<Vec<MappedFont>>,
-    fallback_faces: Vec<Option<Face<'a>>>,
+    fallback_faces: [Option<Face<'a>>; MAX_FALLBACK_FONTS],
     px: f32,
     px_key: u16,
     baseline: isize,
@@ -217,7 +232,7 @@ impl<'a> GlyphBatch<'a> {
         let face = ensure_primary_face(&mut self.primary_face, self.primary_bytes);
         *slot = Some(rasterize_with_face(
             face,
-            self.primary_path,
+            self.primary_file_id,
             self.fallbacks,
             &mut self.fallback_faces,
             ch,
@@ -244,7 +259,7 @@ impl<'a> GlyphBatch<'a> {
         };
         let primary_face = &mut self.primary_face;
         let primary_bytes = self.primary_bytes;
-        let primary_path = self.primary_path;
+        let primary_file_id = self.primary_file_id;
         let fallbacks = self.fallbacks;
         let fallback_faces = &mut self.fallback_faces;
         let px = self.px;
@@ -254,7 +269,7 @@ impl<'a> GlyphBatch<'a> {
                 let face = ensure_primary_face(primary_face, primary_bytes);
                 rasterize_with_face(
                     face,
-                    primary_path,
+                    primary_file_id,
                     fallbacks,
                     fallback_faces,
                     ch,
@@ -281,7 +296,7 @@ impl<'a> GlyphBatch<'a> {
             let primary_face = ensure_primary_face(&mut self.primary_face, self.primary_bytes);
             rasterize_with_face(
                 primary_face,
-                self.primary_path,
+                self.primary_file_id,
                 self.fallbacks,
                 &mut self.fallback_faces,
                 ch,
@@ -305,7 +320,6 @@ impl<'a> GlyphBatch<'a> {
 /// and a byte-budgeted 2-generation (`hot` + `cold`) glyph bitmap cache.
 pub struct FontRenderer {
     primary: MappedFont,
-    primary_path: Option<String>,
     fallbacks: OnceCell<Vec<MappedFont>>,
     base_px: f32,
     scale_120: u32,
@@ -332,7 +346,7 @@ impl FontRenderer {
     }
 
     pub fn with_font(base_px: f32, config_font_path: Option<&str>) -> Result<Self, String> {
-        let (primary, primary_path) = load_primary_font(config_font_path)?;
+        let primary = load_primary_font(config_font_path)?;
         let (cell_width, cell_height, baseline) = {
             let face = Face::parse(primary.as_bytes(), 0)
                 .map_err(|e| format!("Failed to parse font: {e:?}"))?;
@@ -344,7 +358,6 @@ impl FontRenderer {
 
         Ok(Self {
             primary,
-            primary_path,
             fallbacks,
             base_px,
             scale_120: 120,
@@ -394,9 +407,9 @@ impl FontRenderer {
         GlyphBatch {
             primary_bytes: self.primary.as_bytes(),
             primary_face: None,
-            primary_path: self.primary_path.as_deref(),
+            primary_file_id: self.primary.file_id(),
             fallbacks: &self.fallbacks,
-            fallback_faces: Vec::new(),
+            fallback_faces: [const { None }; MAX_FALLBACK_FONTS],
             px: self.px,
             px_key: px_key(self.px),
             baseline: self.baseline,
@@ -450,10 +463,10 @@ impl FontRenderer {
                 promoted
             } else {
                 let primary = Face::parse(self.primary.as_bytes(), 0).ok();
-                let mut fb_faces = Vec::new();
+                let mut fb_faces = [const { None }; MAX_FALLBACK_FONTS];
                 rasterize_with_face(
                     primary.as_ref(),
-                    self.primary_path.as_deref(),
+                    self.primary.file_id(),
                     &self.fallbacks,
                     &mut fb_faces,
                     ch,
@@ -750,33 +763,34 @@ fn ensure_primary_face<'a, 'b>(
 }
 
 fn ensure_fallback_chain<'a>(
-    primary_path: Option<&str>,
+    primary_file_id: (u64, u64),
     fallbacks: &'a OnceCell<Vec<MappedFont>>,
 ) -> &'a [MappedFont] {
     fallbacks.get_or_init(|| {
-        let primary_canon = primary_path.and_then(|p| std::fs::canonicalize(p).ok());
-        let mut seen = Vec::new();
-        let mut loaded = Vec::new();
-        for &path in FALLBACK_FONT_PATHS {
+        let mut seen = Vec::with_capacity(MAX_FALLBACK_FONTS + 1);
+        seen.push(primary_file_id);
+        let mut loaded = Vec::with_capacity(MAX_FALLBACK_FONTS);
+        let mut owned_total = 0usize;
+        for &group in FALLBACK_FONT_GROUPS {
             if loaded.len() >= MAX_FALLBACK_FONTS {
                 break;
             }
-            if primary_path.is_some_and(|p| Path::new(p) == Path::new(path)) {
-                continue;
-            }
-            let canon = std::fs::canonicalize(path).ok();
-            if let Some(ref c) = canon {
-                if primary_canon.as_ref() == Some(c) || seen.contains(c) {
+            for &path in group {
+                let remaining_owned = MAX_OWNED_FALLBACK_BYTES.saturating_sub(owned_total);
+                let Some(mapped) = MappedFont::open_with_owned_limit(path, remaining_owned) else {
                     continue;
+                };
+                let fid = mapped.file_id();
+                if seen.contains(&fid) {
+                    // Already loaded (e.g. primary font or symlink/hardlink alias): satisfy this group.
+                    break;
                 }
-            }
-            if let Some(mapped) =
-                MappedFont::open(path).filter(|m| Face::parse(m.as_bytes(), 0).is_ok())
-            {
-                if let Some(c) = canon {
-                    seen.push(c);
+                if Face::parse(mapped.as_bytes(), 0).is_ok() {
+                    owned_total = owned_total.saturating_add(mapped.owned_bytes());
+                    seen.push(fid);
+                    loaded.push(mapped);
+                    break;
                 }
-                loaded.push(mapped);
             }
         }
         loaded
@@ -818,9 +832,9 @@ fn compute_face_metrics(font_bytes: &[u8], px: f32) -> (usize, usize, isize) {
 
 fn rasterize_with_face<'a>(
     primary: Option<&Face<'a>>,
-    primary_path: Option<&str>,
+    primary_file_id: (u64, u64),
     fallbacks: &'a OnceCell<Vec<MappedFont>>,
-    fallback_faces: &mut Vec<Option<Face<'a>>>,
+    fallback_faces: &mut [Option<Face<'a>>; MAX_FALLBACK_FONTS],
     ch: char,
     px: f32,
     scratch: &mut Vec<f32>,
@@ -831,11 +845,8 @@ fn rasterize_with_face<'a>(
         }
     }
 
-    let chain = ensure_fallback_chain(primary_path, fallbacks);
-    if fallback_faces.len() < chain.len() {
-        fallback_faces.resize_with(chain.len(), || None);
-    }
-    for (idx, mapped) in chain.iter().enumerate() {
+    let chain = ensure_fallback_chain(primary_file_id, fallbacks);
+    for (idx, mapped) in chain.iter().take(MAX_FALLBACK_FONTS).enumerate() {
         if fallback_faces[idx].is_none() {
             fallback_faces[idx] = Face::parse(mapped.as_bytes(), 0).ok();
         }
@@ -853,16 +864,15 @@ fn rasterize_with_face<'a>(
     empty_glyph()
 }
 
-fn load_primary_font(config_font_path: Option<&str>) -> Result<(MappedFont, Option<String>), String> {
+fn load_primary_font(config_font_path: Option<&str>) -> Result<MappedFont, String> {
     if let Ok(custom) = env::var("WLS_TERM_FONT") {
         if let Some(mapped) = MappedFont::open(&custom) {
-            return Ok((mapped, Some(custom)));
+            return Ok(mapped);
         }
     }
 
     if let Some(cfg_path) = config_font_path {
         return MappedFont::open(cfg_path)
-            .map(|mapped| (mapped, Some(cfg_path.to_owned())))
             .ok_or_else(|| format!("configured font file '{cfg_path}' could not be loaded"));
     }
 
@@ -882,7 +892,7 @@ fn load_primary_font(config_font_path: Option<&str>) -> Result<(MappedFont, Opti
         if let Some(mapped) =
             MappedFont::open(path).filter(|m| Face::parse(m.as_bytes(), 0).is_ok())
         {
-            return Ok((mapped, Some(path.to_owned())));
+            return Ok(mapped);
         }
     }
 
@@ -897,7 +907,7 @@ fn load_primary_font(config_font_path: Option<&str>) -> Result<(MappedFont, Opti
             let trimmed = path.trim();
             if !trimmed.is_empty() {
                 if let Some(mapped) = MappedFont::open(trimmed) {
-                    return Ok((mapped, Some(trimmed.to_owned())));
+                    return Ok(mapped);
                 }
             }
         }
@@ -1324,7 +1334,7 @@ mod tests {
         {
             let mut batch = renderer.begin_frame();
             assert!(batch.primary_face.is_none());
-            assert!(batch.fallback_faces.is_empty());
+            assert!(batch.fallback_faces.iter().all(Option::is_none));
             batch.draw_char_with_metrics(
                 &mut canvas,
                 0,

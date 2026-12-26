@@ -481,6 +481,7 @@ pub(crate) struct SearchState {
     pub query: String,
     pub matches: Vec<SearchMatch>,
     pub active_idx: usize,
+    pub dirty: bool,
 }
 
 const MAX_SEARCH_QUERY_CHARS: usize = 128;
@@ -649,7 +650,11 @@ impl App {
             self.term.set_selection(None);
             self.dirty = true;
         }
-        self.write_pty(text.as_bytes());
+        let available = MAX_PTY_WRITE_QUEUE.saturating_sub(self.pty_write_queue.len());
+        let safe_bytes = truncate_utf8_prefix(text.as_bytes(), available);
+        if !safe_bytes.is_empty() {
+            self.write_pty(safe_bytes);
+        }
         if self.needs_proc_polling() {
             self.wake_foreground_monitor();
         }
@@ -939,8 +944,10 @@ impl App {
             }
         }
 
-        if self.search.is_some() {
-            self.recompute_search(false);
+        if let Some(ref mut st) = self.search {
+            if !st.query.is_empty() {
+                st.dirty = true;
+            }
         }
 
         if self.hovered_url.is_some() {
@@ -1224,21 +1231,28 @@ impl App {
         let Some(ref mut state) = self.search else {
             return;
         };
+        state.dirty = false;
         if state.query.is_empty() {
+            let had_matches = !state.matches.is_empty();
             state.matches.clear();
             state.active_idx = 0;
-        } else {
-            state.matches = self.term.search_text(&state.query, MAX_SEARCH_MATCHES);
-            if state.matches.is_empty() {
-                state.active_idx = 0;
-            } else if jump_to_match {
-                // Default to the bottom-most (most recent) match on incremental query edits.
-                state.active_idx = state.matches.len() - 1;
-                let row = state.matches[state.active_idx].abs_row;
-                self.term.scroll_to_abs_row(row);
-            } else if state.active_idx >= state.matches.len() {
-                state.active_idx = state.matches.len() - 1;
+            if had_matches {
+                self.force_full_redraw = true;
             }
+            self.dirty_topbar = true;
+            self.dirty = true;
+            return;
+        }
+        state.matches = self.term.search_text(&state.query, MAX_SEARCH_MATCHES);
+        if state.matches.is_empty() {
+            state.active_idx = 0;
+        } else if jump_to_match {
+            // Default to the bottom-most (most recent) match on incremental query edits.
+            state.active_idx = state.matches.len() - 1;
+            let row = state.matches[state.active_idx].abs_row;
+            self.term.scroll_to_abs_row(row);
+        } else if state.active_idx >= state.matches.len() {
+            state.active_idx = state.matches.len() - 1;
         }
         self.force_full_redraw = true;
         self.dirty_topbar = true;
@@ -1648,6 +1662,10 @@ impl App {
             }
         }
 
+        if self.search.as_ref().is_some_and(|st| st.dirty && !st.query.is_empty()) {
+            self.recompute_search(false);
+        }
+
         let mut cur_frame_dirty = dirty_state_union(self.pending_dirty, self.term.take_dirty_state());
         let cur_cursor = if self.term.cursor_visible {
             let vy = self.term.cursor_y.saturating_add(self.term.display_offset);
@@ -1946,7 +1964,7 @@ impl App {
             self.prev_display_offset = self.term.display_offset;
             self.dirty = false;
             let ime_rect = self.ime_cursor_rectangle();
-            self.text_input.update_cursor_rectangle(ime_rect);
+            self.text_input.update_cursor_rectangle(&self.conn, ime_rect);
             return true;
         }
 

@@ -24,7 +24,6 @@ use smithay_client_toolkit::{
     },
 };
 
-use crate::clipboard::MAX_PASTE_BYTES;
 use crate::render::PreeditState;
 
 use super::App;
@@ -172,28 +171,66 @@ pub struct TextInputDoneOutcome {
     pub commit_text: Option<String>,
 }
 
+/// Maximum UTF-8 byte length accepted from a single `zwp_text_input_v3.commit_string` event.
+const MAX_IME_COMMIT_BYTES: usize = 16 * 1024;
+
+#[inline]
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 impl TextInputBuffer {
     pub fn on_preedit_string(&mut self, text: Option<String>, cursor_begin: i32, cursor_end: i32) {
         let Some(raw) = text.filter(|s| !s.is_empty()) else {
             self.pending_preedit = None;
             return;
         };
+        let raw_begin = usize::try_from(cursor_begin).ok();
+        let raw_end = usize::try_from(cursor_end).ok();
         let mut clean = String::with_capacity(raw.len().min(MAX_PREEDIT_BYTES));
-        for ch in raw.chars() {
-            if !ch.is_control() && clean.len() + ch.len_utf8() <= MAX_PREEDIT_BYTES {
-                clean.push(ch);
+        let mut mapped_begin = raw_begin.and_then(|b| (b == 0).then_some(0usize));
+        let mut mapped_end = raw_end.and_then(|e| (e == 0).then_some(0usize));
+
+        for (raw_idx, ch) in raw.char_indices() {
+            if let Some(b) = raw_begin {
+                if mapped_begin.is_none() && raw_idx >= b {
+                    mapped_begin = Some(clean.len());
+                }
             }
+            if let Some(e) = raw_end {
+                if mapped_end.is_none() && raw_idx >= e {
+                    mapped_end = Some(clean.len());
+                }
+            }
+            if ch.is_control() || is_bidi_control(ch) {
+                continue;
+            }
+            if clean.len() + ch.len_utf8() > MAX_PREEDIT_BYTES {
+                break;
+            }
+            clean.push(ch);
         }
         if clean.is_empty() {
             self.pending_preedit = None;
             return;
         }
-        let begin = usize::try_from(cursor_begin)
-            .ok()
-            .filter(|&b| b <= clean.len() && clean.is_char_boundary(b));
-        let end = usize::try_from(cursor_end)
-            .ok()
-            .filter(|&e| e <= clean.len() && clean.is_char_boundary(e));
+        if let Some(b) = raw_begin {
+            if mapped_begin.is_none() && b <= raw.len() {
+                mapped_begin = Some(clean.len());
+            }
+        }
+        if let Some(e) = raw_end {
+            if mapped_end.is_none() && e <= raw.len() {
+                mapped_end = Some(clean.len());
+            }
+        }
+        let (begin, end) = match (mapped_begin, mapped_end) {
+            (Some(b), Some(e)) if b > e => (Some(e), Some(b)),
+            other => other,
+        };
         self.pending_preedit = Some(PreeditState {
             text: clean,
             cursor_begin: begin,
@@ -206,9 +243,12 @@ impl TextInputBuffer {
             self.pending_commit = None;
             return;
         };
-        let mut bounded = String::with_capacity(raw.len().min(MAX_PASTE_BYTES));
+        let mut bounded = String::with_capacity(raw.len().min(MAX_IME_COMMIT_BYTES));
         for ch in raw.chars() {
-            if bounded.len() + ch.len_utf8() > MAX_PASTE_BYTES {
+            if ch.is_control() || is_bidi_control(ch) {
+                continue;
+            }
+            if bounded.len() + ch.len_utf8() > MAX_IME_COMMIT_BYTES {
                 break;
             }
             bounded.push(ch);
@@ -241,6 +281,8 @@ pub struct TextInputState {
     seat: Option<WlSeat>,
     entered: bool,
     enabled: bool,
+    commit_serial: u32,
+    enable_serial: u32,
     last_cursor_rect: Option<(i32, i32, i32, i32)>,
     pub buffer: TextInputBuffer,
 }
@@ -255,6 +297,8 @@ impl TextInputState {
             seat: None,
             entered: false,
             enabled: false,
+            commit_serial: 0,
+            enable_serial: 0,
             last_cursor_rect: None,
             buffer: TextInputBuffer::default(),
         }
@@ -267,6 +311,8 @@ impl TextInputState {
         if let Some(ref mgr) = self.manager {
             self.text_input = Some(mgr.get_text_input(seat, qh, TextInputData));
             self.seat = Some(seat.clone());
+            self.commit_serial = 0;
+            self.enable_serial = 0;
         }
     }
 
@@ -280,8 +326,22 @@ impl TextInputState {
         }
         self.entered = false;
         self.enabled = false;
+        self.commit_serial = 0;
+        self.enable_serial = 0;
         self.last_cursor_rect = None;
         self.buffer.reset()
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.entered && self.enabled
+    }
+
+    #[inline]
+    pub fn accepts_done_serial(&self, serial: u32) -> bool {
+        self.is_active()
+            && serial.wrapping_sub(self.enable_serial)
+                <= self.commit_serial.wrapping_sub(self.enable_serial)
     }
 
     #[inline]
@@ -289,7 +349,7 @@ impl TextInputState {
         self.buffer.active_preedit.as_ref()
     }
 
-    pub fn on_enter(&mut self, cursor_rect: (i32, i32, i32, i32)) {
+    pub fn on_enter(&mut self, conn: &Connection, cursor_rect: (i32, i32, i32, i32)) {
         self.entered = true;
         self.last_cursor_rect = None;
         if let Some(ref ti) = self.text_input {
@@ -297,32 +357,39 @@ impl TextInputState {
             ti.set_content_type(ContentHint::None, ContentPurpose::Terminal);
             ti.set_cursor_rectangle(cursor_rect.0, cursor_rect.1, cursor_rect.2, cursor_rect.3);
             ti.commit();
+            self.commit_serial = self.commit_serial.wrapping_add(1);
+            self.enable_serial = self.commit_serial;
             self.enabled = true;
             self.last_cursor_rect = Some(cursor_rect);
+            let _ = conn.flush();
         }
     }
 
-    pub fn on_leave(&mut self) -> bool {
+    pub fn on_leave(&mut self, conn: &Connection) -> bool {
         self.entered = false;
         self.last_cursor_rect = None;
         if let Some(ref ti) = self.text_input {
             if self.enabled {
                 ti.disable();
                 ti.commit();
+                self.commit_serial = self.commit_serial.wrapping_add(1);
                 self.enabled = false;
+                let _ = conn.flush();
             }
         }
         self.buffer.reset()
     }
 
-    pub fn update_cursor_rectangle(&mut self, rect: (i32, i32, i32, i32)) {
+    pub fn update_cursor_rectangle(&mut self, conn: &Connection, rect: (i32, i32, i32, i32)) {
         if !self.entered || !self.enabled || self.last_cursor_rect == Some(rect) {
             return;
         }
         if let Some(ref ti) = self.text_input {
             ti.set_cursor_rectangle(rect.0, rect.1, rect.2, rect.3);
             ti.commit();
+            self.commit_serial = self.commit_serial.wrapping_add(1);
             self.last_cursor_rect = Some(rect);
+            let _ = conn.flush();
         }
     }
 }
@@ -353,18 +420,18 @@ impl Dispatch2<ZwpTextInputV3, App> for TextInputData {
         state: &mut App,
         _: &ZwpTextInputV3,
         event: zwp_text_input_v3::Event,
-        _: &Connection,
+        conn: &Connection,
         _: &QueueHandle<App>,
     ) {
         match event {
             zwp_text_input_v3::Event::Enter { surface } => {
                 if state.window.wl_surface() == &surface {
                     let rect = state.ime_cursor_rectangle();
-                    state.text_input.on_enter(rect);
+                    state.text_input.on_enter(conn, rect);
                 }
             }
             zwp_text_input_v3::Event::Leave { surface } => {
-                if state.window.wl_surface() == &surface && state.text_input.on_leave() {
+                if state.window.wl_surface() == &surface && state.text_input.on_leave(conn) {
                     state.mark_cursor_row_dirty_for_ime();
                 }
             }
@@ -373,16 +440,25 @@ impl Dispatch2<ZwpTextInputV3, App> for TextInputData {
                 cursor_begin,
                 cursor_end,
             } => {
-                state
-                    .text_input
-                    .buffer
-                    .on_preedit_string(text, cursor_begin, cursor_end);
+                if state.text_input.is_active() {
+                    state
+                        .text_input
+                        .buffer
+                        .on_preedit_string(text, cursor_begin, cursor_end);
+                }
             }
             zwp_text_input_v3::Event::CommitString { text } => {
-                state.text_input.buffer.on_commit_string(text);
+                if state.text_input.is_active() {
+                    state.text_input.buffer.on_commit_string(text);
+                }
             }
             zwp_text_input_v3::Event::DeleteSurroundingText { .. } => {}
-            zwp_text_input_v3::Event::Done { .. } => {
+            zwp_text_input_v3::Event::Done { serial } => {
+                if !state.text_input.accepts_done_serial(serial) {
+                    state.text_input.buffer.pending_preedit = None;
+                    state.text_input.buffer.pending_commit = None;
+                    return;
+                }
                 let outcome = state.text_input.buffer.on_done();
                 if outcome.preedit_changed {
                     state.mark_cursor_row_dirty_for_ime();
@@ -391,7 +467,7 @@ impl Dispatch2<ZwpTextInputV3, App> for TextInputData {
                     state.on_ime_commit_text(&committed);
                 }
                 let rect = state.ime_cursor_rectangle();
-                state.text_input.update_cursor_rectangle(rect);
+                state.text_input.update_cursor_rectangle(conn, rect);
             }
             _ => {}
         }
@@ -407,8 +483,8 @@ mod tests {
         let mut buf = TextInputBuffer::default();
         assert!(buf.active_preedit.is_none());
 
-        // Pending preedit is double-buffered until done.
-        buf.on_preedit_string(Some("nih\x07on".to_string()), 0, 5);
+        // Pending preedit is double-buffered until done and remaps cursor offsets across stripped controls.
+        buf.on_preedit_string(Some("nih\x07\u{202E}on".to_string()), 0, 9);
         assert!(buf.active_preedit.is_none());
         let out = buf.on_done();
         assert!(out.preedit_changed);
@@ -417,17 +493,21 @@ mod tests {
             buf.active_preedit.as_ref().map(|p| p.text.as_str()),
             Some("nihon")
         );
+        assert_eq!(buf.active_preedit.as_ref().and_then(|p| p.cursor_begin), Some(0));
+        assert_eq!(buf.active_preedit.as_ref().and_then(|p| p.cursor_end), Some(5));
 
-        // Commit clears preedit when no new preedit_string arrived before done.
-        buf.on_commit_string(Some("日本".to_string()));
+        // Commit sanitizes control/escape/Bidi chars and clears preedit when no new preedit arrived.
+        buf.on_commit_string(Some("\x1b[31m日本\r\n\u{202E}".to_string()));
         let out2 = buf.on_done();
         assert!(out2.preedit_changed);
-        assert_eq!(out2.commit_text.as_deref(), Some("日本"));
+        assert_eq!(out2.commit_text.as_deref(), Some("[31m日本"));
         assert!(buf.active_preedit.is_none());
 
-        // Reset clears active preedit and reports change.
-        buf.on_preedit_string(Some("abc".to_string()), 1, 2);
+        // Reversed preedit cursor bounds are normalized cleanly.
+        buf.on_preedit_string(Some("abc".to_string()), 3, 1);
         let _ = buf.on_done();
+        assert_eq!(buf.active_preedit.as_ref().and_then(|p| p.cursor_begin), Some(1));
+        assert_eq!(buf.active_preedit.as_ref().and_then(|p| p.cursor_end), Some(3));
         assert!(buf.reset());
         assert!(!buf.reset());
     }

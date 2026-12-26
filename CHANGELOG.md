@@ -2,6 +2,15 @@
 
 Notable highlights for each release of **wls-term** (formerly `niri-term`).
 
+## v1.17.1 (2026-12-26)
+- **Security, Protocol & Performance Hardening:**
+  - Replaced `GraphemeOverflowStore`'s `HashMap` full-scan operations with an ordered `BTreeMap<(u64, u16), Box<str>>` with `O(log N)` front eviction, range-scoped `clear_range`/`clear_rows`/`shift_scroll_up`/`shift_scroll_down`, and `grid_op_budget` accounting to eliminate CPU-amplification DoS.
+  - Kept `GraphemeOverflowStore` coordinates synchronized across `CSI P` (DCH), `CSI @` (ICH), `clear_wide_overlap_at_cold`, `widen_last_grapheme`/`narrow_last_grapheme`, wrap-padding, and alt-screen/clipped `Terminal::resize`.
+  - Sanitized `zwp_text_input_v3.commit_string` (16 KiB cap, stripping control/ESC/CR/LF and Bidi `Cf` characters, UTF-8-boundary-safe PTY queue truncation), gated IME events on active `entered && enabled` state + `Done` serial validation, flushed Wayland connection after `commit()`, remapped preedit cursor byte offsets accurately across stripped characters, and skipped zero-width combining marks in inline preedit rendering.
+  - Deferred live scrollback search recomputation to once-per-frame in `draw()` (avoiding synchronous scans on every PTY read and empty-query full redraws) and replaced naive search with linear-time KMP matching in `Terminal::search_text()`.
+  - Cached `/proc/sys/kernel/hostname` once in `OnceLock` and skipped hostname reads for empty/`localhost` `OSC 7` URIs.
+  - Role-grouped `FALLBACK_FONT_GROUPS` so CJK is never starved by Latin fonts, deduplicated fallback fonts by `(dev, ino)` without `canonicalize()`, capped aggregate `FontBacking::Owned` fallback memory at 8 MiB, eliminated per-frame heap allocation for `GlyphBatch::fallback_faces`, and wrapped `DragOffer` in an RAII guard so timed-out/cancelled DnD offers never leak.
+
 ## v1.17.0 (2026-12-26)
 - **Tier 3 Strategic IME, Grapheme Cluster Fidelity & Multi-Font Fallback:**
   - **Native Wayland IME (`zwp_text_input_v3`):** Bound `zwp_text_input_manager_v3` per seat with double-buffered `preedit_string`/`commit_string`/`done` handling, logical cursor-rectangle reporting for IME candidate windows, and cold-path inline underlined preedit rendering at the cursor cell (`0` overhead when no IME is active).

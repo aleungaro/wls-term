@@ -18,6 +18,8 @@ enum FontBacking {
 /// copy otherwise to prevent `&[u8]` aliasing UB and `SIGBUS` crashes on concurrent truncation.
 pub struct MappedFont {
     backing: FontBacking,
+    dev: u64,
+    ino: u64,
 }
 
 fn is_immutable_system_font(uid: u32, mode: u32) -> bool {
@@ -66,6 +68,13 @@ fn can_safely_mmap(file: &File, uid: u32, mode: u32) -> bool {
 
 impl MappedFont {
     pub fn open(path: &str) -> Option<Self> {
+        Self::open_with_owned_limit(path, MAX_FONT_BYTES as usize)
+    }
+
+    /// Opens a font file, mapping immutable root-owned local system fonts zero-copy and
+    /// enforcing `max_owned_bytes` whenever an in-memory heap copy (`FontBacking::Owned`)
+    /// is required (e.g., on overlayfs/tmpfs/NFS or user-writable fonts).
+    pub fn open_with_owned_limit(path: &str, max_owned_bytes: usize) -> Option<Self> {
         // Open with `O_NONBLOCK | O_CLOEXEC | O_NOCTTY` before `fstat` so FIFOs or blocking device
         // nodes never hang startup or acquire a controlling TTY before `meta.is_file()` rejects them.
         let file = OpenOptions::new()
@@ -77,6 +86,8 @@ impl MappedFont {
         if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FONT_BYTES {
             return None;
         }
+        let dev = meta.dev();
+        let ino = meta.ino();
 
         if can_safely_mmap(&file, meta.uid(), meta.mode()) {
             // SAFETY: `can_safely_mmap` verified `file` is a regular, non-empty, root-owned file
@@ -89,17 +100,38 @@ impl MappedFont {
             let mmap = unsafe { MmapOptions::new().len(meta.len() as usize).map(&file).ok()? };
             Some(Self {
                 backing: FontBacking::Mmap(mmap),
+                dev,
+                ino,
             })
         } else {
-            let cap = (meta.len().min(MAX_FONT_BYTES) as usize).saturating_add(1);
+            let owned_cap = (max_owned_bytes as u64).min(MAX_FONT_BYTES);
+            if owned_cap == 0 || meta.len() > owned_cap {
+                return None;
+            }
+            let cap = (meta.len().min(owned_cap) as usize).saturating_add(1);
             let mut buf = Vec::with_capacity(cap);
-            file.take(MAX_FONT_BYTES + 1).read_to_end(&mut buf).ok()?;
-            if buf.is_empty() || (buf.len() as u64) > MAX_FONT_BYTES {
+            file.take(owned_cap + 1).read_to_end(&mut buf).ok()?;
+            if buf.is_empty() || (buf.len() as u64) > owned_cap {
                 return None;
             }
             Some(Self {
                 backing: FontBacking::Owned(buf.into_boxed_slice()),
+                dev,
+                ino,
             })
+        }
+    }
+
+    #[inline]
+    pub fn file_id(&self) -> (u64, u64) {
+        (self.dev, self.ino)
+    }
+
+    #[inline]
+    pub fn owned_bytes(&self) -> usize {
+        match &self.backing {
+            FontBacking::Mmap(_) => 0,
+            FontBacking::Owned(bytes) => bytes.len(),
         }
     }
 

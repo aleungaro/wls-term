@@ -3386,3 +3386,40 @@ fn grapheme_overflow_store_preserves_clusters_for_copy_and_evicts_cleanly() {
     parser.advance(&mut term, b"\x1bc");
     assert!(term.grapheme_store.is_none());
 }
+
+#[test]
+fn grapheme_overflow_tracks_dch_ich_and_alt_resize() {
+    let mut term = Terminal::with_config(10, 3, DEFAULT_FG, DEFAULT_BG, 2);
+    let mut parser = vte::Parser::new();
+
+    // Write "a" + "e\u{0301}" + "b" on row 0, then ICH (CSI @) shifts "e\u{0301}" right by 2.
+    parser.advance(&mut term, "ae\u{0301}b".as_bytes());
+    assert_eq!(term.cell_grapheme(0, 1), Some("e\u{0301}"));
+    parser.advance(&mut term, b"\x1b[1;2H\x1b[2@");
+    assert_eq!(term.cell_grapheme(0, 1), None);
+    assert_eq!(term.cell_grapheme(0, 3), Some("e\u{0301}"));
+
+    // DCH (CSI P) shifts "e\u{0301}" back left by 1 to col 2.
+    parser.advance(&mut term, b"\x1b[1;2H\x1b[1P");
+    assert_eq!(term.cell_grapheme(0, 3), None);
+    assert_eq!(term.cell_grapheme(0, 2), Some("e\u{0301}"));
+
+    // Alt-screen vertical resize shifts grapheme rows along with cursor_y row_offset.
+    parser.advance(&mut term, "\x1b[?1049h\x1b[3;1He\u{0301}".as_bytes());
+    assert_eq!(term.cell_grapheme(2, 0), Some("e\u{0301}"));
+    term.resize(10, 2);
+    assert_eq!(term.cell_grapheme(1, 0), Some("e\u{0301}"));
+}
+
+#[test]
+fn kmp_search_handles_repetitive_patterns_accurately() {
+    let mut term = Terminal::with_config(40, 2, DEFAULT_FG, DEFAULT_BG, 2);
+    let mut parser = vte::Parser::new();
+    parser.advance(&mut term, b"aaaaaaab aaaaaaab");
+    let matches = term.search_text("aaaab", 10);
+    assert_eq!(matches.len(), 2);
+    assert_eq!(matches[0].start_col, 3);
+    assert_eq!(matches[0].end_col, 7);
+    assert_eq!(matches[1].start_col, 12);
+    assert_eq!(matches[1].end_col, 16);
+}

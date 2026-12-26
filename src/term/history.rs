@@ -488,6 +488,25 @@ impl Terminal {
             return Vec::new();
         }
         let needle_len = needle.len();
+        // KMP prefix table for O(rows * cols + needle_len) worst-case matching.
+        let mut lps = vec![0usize; needle_len];
+        {
+            let mut len = 0usize;
+            let mut i = 1usize;
+            while i < needle_len {
+                if needle[i] == needle[len] {
+                    len += 1;
+                    lps[i] = len;
+                    i += 1;
+                } else if len != 0 {
+                    len = lps[len - 1];
+                } else {
+                    lps[i] = 0;
+                    i += 1;
+                }
+            }
+        }
+
         let total_rows = self.scrollback.len() + self.rows;
         let mut matches = Vec::new();
         let mut row_chars: Vec<(char, usize, usize)> = Vec::new();
@@ -516,27 +535,29 @@ impl Terminal {
             if row_chars.len() < needle_len {
                 continue;
             }
-            let mut idx = 0usize;
-            while idx + needle_len <= row_chars.len() {
-                let mut matched = true;
-                for k in 0..needle_len {
-                    if row_chars[idx + k].0 != needle[k] {
-                        matched = false;
-                        break;
+            let mut i = 0usize;
+            let mut j = 0usize;
+            while i < row_chars.len() {
+                if row_chars[i].0 == needle[j] {
+                    i += 1;
+                    j += 1;
+                    if j == needle_len {
+                        let start_idx = i - needle_len;
+                        matches.push(SearchMatch {
+                            abs_row,
+                            start_col: row_chars[start_idx].1,
+                            end_col: row_chars[i - 1].2,
+                        });
+                        if matches.len() >= max_matches {
+                            return matches;
+                        }
+                        // Non-overlapping matches: reset pattern cursor to 0.
+                        j = 0;
                     }
-                }
-                if matched {
-                    matches.push(SearchMatch {
-                        abs_row,
-                        start_col: row_chars[idx].1,
-                        end_col: row_chars[idx + needle_len - 1].2,
-                    });
-                    if matches.len() >= max_matches {
-                        return matches;
-                    }
-                    idx += needle_len;
+                } else if j != 0 {
+                    j = lps[j - 1];
                 } else {
-                    idx += 1;
+                    i += 1;
                 }
             }
         }
@@ -719,7 +740,10 @@ impl Terminal {
             self.sync_hyperlink_max_cell_key();
         }
         if let Some(gstore) = self.grapheme_store.as_deref_mut() {
-            gstore.evict_before_mono_row(min_mono);
+            let gevicted = gstore.evict_before_mono_row(min_mono);
+            if gevicted > 0 {
+                self.grid_op_budget = self.grid_op_budget.saturating_sub(gevicted);
+            }
         }
     }
 
@@ -770,8 +794,12 @@ impl Terminal {
         col_end: usize,
     ) {
         let mono_row = self.abs_to_mono_row(self.scrollback.len() + live_row);
-        if let Some(gstore) = self.grapheme_store.as_deref_mut() {
-            gstore.clear_range(mono_row, col_start, col_end);
+        let work = self
+            .grapheme_store
+            .as_deref_mut()
+            .map_or(0, |gstore| gstore.clear_range(mono_row, col_start, col_end));
+        if work > 0 {
+            self.grid_op_budget = self.grid_op_budget.saturating_sub(work);
         }
     }
 
@@ -784,8 +812,68 @@ impl Terminal {
         let hist_len = self.scrollback.len();
         let mono_start = self.abs_to_mono_row(hist_len + live_start);
         let mono_end = self.abs_to_mono_row(hist_len + live_end);
-        if let Some(gstore) = self.grapheme_store.as_deref_mut() {
-            gstore.clear_rows(mono_start, mono_end);
+        let work = self
+            .grapheme_store
+            .as_deref_mut()
+            .map_or(0, |gstore| gstore.clear_rows(mono_start, mono_end));
+        if work > 0 {
+            self.grid_op_budget = self.grid_op_budget.saturating_sub(work);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn shift_graphemes_left_in_row(
+        &mut self,
+        live_row: usize,
+        col: usize,
+        count: usize,
+        cleared_prev_wide: bool,
+        cleared_next_wide: bool,
+    ) {
+        let mono_row = self.abs_to_mono_row(self.scrollback.len() + live_row);
+        let work = self.grapheme_store.as_deref_mut().map_or(0, |gstore| {
+            if cleared_prev_wide && col > 0 {
+                gstore.clear_cell(mono_row, col - 1);
+            }
+            if cleared_next_wide {
+                gstore.clear_cell(mono_row, col.saturating_add(count));
+            }
+            gstore.shift_left_in_row(mono_row, col, count)
+        });
+        if work > 0 {
+            self.grid_op_budget = self.grid_op_budget.saturating_sub(work);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn shift_graphemes_right_in_row(
+        &mut self,
+        live_row: usize,
+        col: usize,
+        count: usize,
+        cleared_prev_wide: bool,
+        cleared_cx_spacer: bool,
+        cleared_last_wide: bool,
+    ) {
+        let cols = self.cols;
+        let mono_row = self.abs_to_mono_row(self.scrollback.len() + live_row);
+        let work = self.grapheme_store.as_deref_mut().map_or(0, |gstore| {
+            if cleared_prev_wide && col > 0 {
+                gstore.clear_cell(mono_row, col - 1);
+            }
+            if cleared_cx_spacer {
+                gstore.clear_cell(mono_row, col);
+            }
+            let moved = gstore.shift_right_in_row(mono_row, col, count, cols);
+            if cleared_last_wide && cols > 0 {
+                gstore.clear_cell(mono_row, cols - 1);
+            }
+            moved
+        });
+        if work > 0 {
+            self.grid_op_budget = self.grid_op_budget.saturating_sub(work);
         }
     }
 
@@ -1859,6 +1947,27 @@ impl GraphemeOverflowStore {
         self.entries.get(&(mono_row, col_u16)).map(Box::as_ref)
     }
 
+    #[inline]
+    pub(crate) fn take_cell(&mut self, mono_row: u64, col: usize) -> Option<Box<str>> {
+        let col_u16 = u16::try_from(col).ok()?;
+        self.entries.remove(&(mono_row, col_u16))
+    }
+
+    pub(crate) fn insert_cell(&mut self, mono_row: u64, col: usize, cluster: Box<str>) {
+        let Ok(col_u16) = u16::try_from(col) else {
+            return;
+        };
+        let key = (mono_row, col_u16);
+        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_GRAPHEME_ENTRIES {
+            for _ in 0..64 {
+                if self.entries.pop_first().is_none() {
+                    break;
+                }
+            }
+        }
+        self.entries.insert(key, cluster);
+    }
+
     pub(crate) fn append_codepoint(
         &mut self,
         mono_row: u64,
@@ -1871,9 +1980,11 @@ impl GraphemeOverflowStore {
         };
         let key = (mono_row, col_u16);
         if !self.entries.contains_key(&key) && self.entries.len() >= MAX_GRAPHEME_ENTRIES {
-            // Evict oldest row entries to stay strictly bounded.
-            if let Some(&min_row) = self.entries.keys().map(|(r, _)| r).min() {
-                self.entries.retain(|&(r, _), _| r > min_row);
+            // Amortized O(log N) eviction of oldest entries from the BTreeMap front.
+            for _ in 0..64 {
+                if self.entries.pop_first().is_none() {
+                    break;
+                }
             }
             if self.entries.len() >= MAX_GRAPHEME_ENTRIES {
                 return;
@@ -1906,72 +2017,257 @@ impl GraphemeOverflowStore {
         }
     }
 
-    pub(crate) fn clear_range(&mut self, mono_row: u64, col_start: usize, col_end: usize) {
+    pub(crate) fn clear_range(
+        &mut self,
+        mono_row: u64,
+        col_start: usize,
+        col_end: usize,
+    ) -> usize {
         if self.entries.is_empty() || col_start > col_end {
-            return;
+            return 0;
         }
         let s = col_start.min(u16::MAX as usize) as u16;
         let e = col_end.min(u16::MAX as usize) as u16;
-        self.entries
-            .retain(|&(r, c), _| r != mono_row || c < s || c > e);
+        if e.saturating_sub(s) <= 4 {
+            let mut removed = 0usize;
+            for c in s..=e {
+                if self.entries.remove(&(mono_row, c)).is_some() {
+                    removed += 1;
+                }
+            }
+            return removed;
+        }
+        if self
+            .entries
+            .last_key_value()
+            .is_none_or(|(&(r, _), _)| r < mono_row)
+            || self
+                .entries
+                .first_key_value()
+                .is_none_or(|(&(r, _), _)| r > mono_row)
+        {
+            return 0;
+        }
+        let keys: Vec<(u64, u16)> = self
+            .entries
+            .range((mono_row, s)..=(mono_row, e))
+            .map(|(&k, _)| k)
+            .collect();
+        let count = keys.len();
+        for k in keys {
+            self.entries.remove(&k);
+        }
+        count
     }
 
-    pub(crate) fn clear_rows(&mut self, mono_start: u64, mono_end: u64) {
+    pub(crate) fn clear_rows(&mut self, mono_start: u64, mono_end: u64) -> usize {
         if self.entries.is_empty() || mono_start > mono_end {
-            return;
+            return 0;
         }
-        self.entries
-            .retain(|&(r, _), _| r < mono_start || r > mono_end);
+        if self
+            .entries
+            .last_key_value()
+            .is_none_or(|(&(r, _), _)| r < mono_start)
+            || self
+                .entries
+                .first_key_value()
+                .is_none_or(|(&(r, _), _)| r > mono_end)
+        {
+            return 0;
+        }
+        let keys: Vec<(u64, u16)> = self
+            .entries
+            .range((mono_start, 0)..=(mono_end, u16::MAX))
+            .map(|(&k, _)| k)
+            .collect();
+        let count = keys.len();
+        for k in keys {
+            self.entries.remove(&k);
+        }
+        count
     }
 
-    pub(crate) fn evict_before_mono_row(&mut self, min_mono_row: u64) {
-        if self.entries.is_empty() {
-            return;
+    pub(crate) fn evict_before_mono_row(&mut self, min_mono_row: u64) -> usize {
+        let mut evicted = 0usize;
+        while let Some((&(r, _), _)) = self.entries.first_key_value() {
+            if r >= min_mono_row {
+                break;
+            }
+            self.entries.pop_first();
+            evicted += 1;
         }
-        self.entries.retain(|&(r, _), _| r >= min_mono_row);
+        evicted
     }
 
-    pub(crate) fn shift_scroll_up(&mut self, mono_top: u64, mono_bottom: u64, count: usize) {
+    pub(crate) fn shift_scroll_up(
+        &mut self,
+        mono_top: u64,
+        mono_bottom: u64,
+        count: usize,
+    ) -> usize {
         if self.entries.is_empty() || mono_top > mono_bottom || count == 0 {
-            return;
+            return 0;
+        }
+        if self
+            .entries
+            .last_key_value()
+            .is_none_or(|(&(r, _), _)| r < mono_top)
+            || self
+                .entries
+                .first_key_value()
+                .is_none_or(|(&(r, _), _)| r > mono_bottom)
+        {
+            return 0;
         }
         let count_u64 = count as u64;
         let keep_start = mono_top.saturating_add(count_u64);
-        let mut moved = Vec::new();
-        let old = std::mem::take(&mut self.entries);
-        for ((r, c), v) in old {
-            if r < mono_top || r > mono_bottom {
-                self.entries.insert((r, c), v);
-            } else if r >= keep_start {
-                moved.push(((r - count_u64, c), v));
+        let keys: Vec<(u64, u16)> = self
+            .entries
+            .range((mono_top, 0)..=(mono_bottom, u16::MAX))
+            .map(|(&k, _)| k)
+            .collect();
+        let work = keys.len();
+        let mut moved = Vec::with_capacity(work);
+        for k @ (r, c) in keys {
+            if let Some(v) = self.entries.remove(&k) {
+                if r >= keep_start {
+                    moved.push(((r - count_u64, c), v));
+                }
             }
         }
         for (k, v) in moved {
             self.entries.insert(k, v);
         }
+        work
     }
 
-    pub(crate) fn shift_scroll_down(&mut self, mono_top: u64, mono_bottom: u64, count: usize) {
+    pub(crate) fn shift_scroll_down(
+        &mut self,
+        mono_top: u64,
+        mono_bottom: u64,
+        count: usize,
+    ) -> usize {
         if self.entries.is_empty() || mono_top > mono_bottom || count == 0 {
-            return;
+            return 0;
+        }
+        if self
+            .entries
+            .last_key_value()
+            .is_none_or(|(&(r, _), _)| r < mono_top)
+            || self
+                .entries
+                .first_key_value()
+                .is_none_or(|(&(r, _), _)| r > mono_bottom)
+        {
+            return 0;
         }
         let count_u64 = count as u64;
         let drop_start = mono_bottom
             .saturating_add(1)
             .saturating_sub(count_u64)
             .max(mono_top);
-        let mut moved = Vec::new();
-        let old = std::mem::take(&mut self.entries);
-        for ((r, c), v) in old {
-            if r < mono_top || r > mono_bottom {
-                self.entries.insert((r, c), v);
-            } else if r < drop_start {
-                moved.push(((r.saturating_add(count_u64), c), v));
+        let keys: Vec<(u64, u16)> = self
+            .entries
+            .range((mono_top, 0)..=(mono_bottom, u16::MAX))
+            .map(|(&k, _)| k)
+            .collect();
+        let work = keys.len();
+        let mut moved = Vec::with_capacity(work);
+        for k @ (r, c) in keys {
+            if let Some(v) = self.entries.remove(&k) {
+                if r < drop_start {
+                    moved.push(((r.saturating_add(count_u64), c), v));
+                }
             }
         }
         for (k, v) in moved {
             self.entries.insert(k, v);
         }
+        work
+    }
+
+    pub(crate) fn shift_left_in_row(&mut self, mono_row: u64, col: usize, count: usize) -> usize {
+        if self.entries.is_empty() || count == 0 {
+            return 0;
+        }
+        let Ok(col_u16) = u16::try_from(col) else {
+            return 0;
+        };
+        if self
+            .entries
+            .last_key_value()
+            .is_none_or(|(&(r, _), _)| r < mono_row)
+            || self
+                .entries
+                .first_key_value()
+                .is_none_or(|(&(r, _), _)| r > mono_row)
+        {
+            return 0;
+        }
+        let del_end = col.saturating_add(count);
+        let keys: Vec<(u64, u16)> = self
+            .entries
+            .range((mono_row, col_u16)..=(mono_row, u16::MAX))
+            .map(|(&k, _)| k)
+            .collect();
+        let work = keys.len();
+        let mut moved = Vec::with_capacity(work);
+        for k @ (_, c) in keys {
+            if let Some(v) = self.entries.remove(&k) {
+                if (c as usize) >= del_end {
+                    moved.push(((mono_row, ((c as usize) - count) as u16), v));
+                }
+            }
+        }
+        for (k, v) in moved {
+            self.entries.insert(k, v);
+        }
+        work
+    }
+
+    pub(crate) fn shift_right_in_row(
+        &mut self,
+        mono_row: u64,
+        col: usize,
+        count: usize,
+        cols: usize,
+    ) -> usize {
+        if self.entries.is_empty() || count == 0 {
+            return 0;
+        }
+        let Ok(col_u16) = u16::try_from(col) else {
+            return 0;
+        };
+        if self
+            .entries
+            .last_key_value()
+            .is_none_or(|(&(r, _), _)| r < mono_row)
+            || self
+                .entries
+                .first_key_value()
+                .is_none_or(|(&(r, _), _)| r > mono_row)
+        {
+            return 0;
+        }
+        let keys: Vec<(u64, u16)> = self
+            .entries
+            .range((mono_row, col_u16)..=(mono_row, u16::MAX))
+            .map(|(&k, _)| k)
+            .collect();
+        let work = keys.len();
+        let mut moved = Vec::with_capacity(work);
+        for k @ (_, c) in keys {
+            if let Some(v) = self.entries.remove(&k) {
+                let next_col = (c as usize).saturating_add(count);
+                if next_col < cols {
+                    moved.push(((mono_row, next_col as u16), v));
+                }
+            }
+        }
+        for (k, v) in moved {
+            self.entries.insert(k, v);
+        }
+        work
     }
 
     pub(crate) fn clip_to_grid(&mut self, mono_live_start: u64, new_cols: usize, new_rows: usize) {
@@ -1979,8 +2275,23 @@ impl GraphemeOverflowStore {
             return;
         }
         let max_mono_row = mono_live_start.saturating_add(new_rows as u64);
-        self.entries.retain(|&(r, c), _| {
-            r < mono_live_start || (r < max_mono_row && (c as usize) < new_cols)
-        });
+        while let Some((&(r, _), _)) = self.entries.last_key_value() {
+            if r < max_mono_row {
+                break;
+            }
+            self.entries.pop_last();
+        }
+        if new_rows == 0 {
+            return;
+        }
+        let last_live = max_mono_row.saturating_sub(1);
+        let keys: Vec<(u64, u16)> = self
+            .entries
+            .range((mono_live_start, 0)..=(last_live, u16::MAX))
+            .filter_map(|(&(r, c), _)| ((c as usize) >= new_cols).then_some((r, c)))
+            .collect();
+        for k in keys {
+            self.entries.remove(&k);
+        }
     }
 }

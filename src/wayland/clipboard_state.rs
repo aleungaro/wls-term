@@ -433,13 +433,38 @@ impl WaylandClipboard {
         read_pipe: ReadPipe,
         loop_handle: &LoopHandle<'static, App>,
         is_uri_list: bool,
-        mut dnd_offer: Option<DragOffer>,
+        dnd_offer: Option<DragOffer>,
     ) {
-        if crate::pty::set_nonblocking(read_pipe.as_fd()).is_err() {
-            if let Some(offer) = dnd_offer.take() {
-                offer.destroy();
+        struct OwnedDragOffer(Option<DragOffer>);
+        impl OwnedDragOffer {
+            fn finish_and_destroy(&mut self) -> bool {
+                if let Some(offer) = self.0.take() {
+                    offer.finish();
+                    offer.destroy();
+                    true
+                } else {
+                    false
+                }
             }
+            fn destroy_now(&mut self) -> bool {
+                if let Some(offer) = self.0.take() {
+                    offer.destroy();
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        impl Drop for OwnedDragOffer {
+            fn drop(&mut self) {
+                let _ = self.destroy_now();
+            }
+        }
+
+        let mut dnd_offer = OwnedDragOffer(dnd_offer);
+        if crate::pty::set_nonblocking(read_pipe.as_fd()).is_err() {
             // Abort cleanly without registering a potentially blocking FD in calloop.
+            // `OwnedDragOffer::drop` destroys any attached offer.
             return;
         }
 
@@ -452,9 +477,7 @@ impl WaylandClipboard {
                 match (&**file).read(&mut chunk[..max_read]) {
                     Ok(0) => {
                         state.clipboard.finish_active_paste(&state.loop_handle);
-                        if let Some(offer) = dnd_offer.take() {
-                            offer.finish();
-                            offer.destroy();
+                        if dnd_offer.finish_and_destroy() {
                             let _ = state.conn.flush();
                         }
                         let text = String::from_utf8_lossy(&collected);
@@ -474,9 +497,7 @@ impl WaylandClipboard {
                         collected.extend_from_slice(&chunk[..n.min(remaining)]);
                         if collected.len() >= MAX_PASTE_BYTES {
                             state.clipboard.finish_active_paste(&state.loop_handle);
-                            if let Some(offer) = dnd_offer.take() {
-                                offer.finish();
-                                offer.destroy();
+                            if dnd_offer.finish_and_destroy() {
                                 let _ = state.conn.flush();
                             }
                             let safe_bytes = trim_incomplete_utf8_tail(&collected);
@@ -498,8 +519,7 @@ impl WaylandClipboard {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => {
                         state.clipboard.finish_active_paste(&state.loop_handle);
-                        if let Some(offer) = dnd_offer.take() {
-                            offer.destroy();
+                        if dnd_offer.destroy_now() {
                             let _ = state.conn.flush();
                         }
                         return PostAction::Remove;
