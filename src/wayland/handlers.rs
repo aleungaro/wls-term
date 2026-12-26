@@ -190,6 +190,9 @@ impl App {
         self.last_serial = 0;
         self.modifiers = Modifiers::default();
         self.composer.reset();
+        if self.text_input.detach_seat(seat) {
+            self.mark_cursor_row_dirty_for_ime();
+        }
         self.refresh_hovered_url();
         self.dirty = true;
     }
@@ -249,6 +252,7 @@ impl SeatHandler for App {
             ) {
                 self.keyboard = Some(kbd);
                 self.keyboard_seat = Some(seat.clone());
+                self.text_input.attach_seat(qh, &seat);
             }
         }
 
@@ -281,6 +285,9 @@ impl SeatHandler for App {
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
         self.release_keyboard_for_seat(&seat);
         self.release_pointer_for_seat(&seat);
+        if self.text_input.detach_seat(&seat) {
+            self.mark_cursor_row_dirty_for_ime();
+        }
         self.clipboard
             .clear_device_for_seat(&seat, &self.loop_handle);
     }

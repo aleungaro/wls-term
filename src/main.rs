@@ -51,7 +51,7 @@ use wayland::{
     APP_NAME, App, INITIAL_HEIGHT, INITIAL_WIDTH, MIN_SCALE_120, PtyEventSource,
     clipboard_state::WaylandClipboard,
     pointer_state::PointerState,
-    protocols::FractionalScaleState,
+    protocols::{FractionalScaleState, TextInputState},
 };
 
 fn main() {
@@ -116,6 +116,7 @@ fn run(cfg: AppConfig) -> Result<(), String> {
 
     let fractional_scale =
         FractionalScaleState::bind_and_attach(&globals, &qh, window.wl_surface());
+    let text_input = TextInputState::bind(&globals, &qh);
     window.commit();
     let _ = conn.flush();
 
@@ -206,6 +207,7 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         output_state: OutputState::new(&globals, &qh),
         shm,
         fractional_scale,
+        text_input,
         cursor_shape_manager,
         clipboard: WaylandClipboard::new(data_device_manager, primary_selection_manager),
         pointer_state: PointerState::default(),

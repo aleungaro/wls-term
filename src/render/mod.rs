@@ -18,6 +18,14 @@ use topbar::{
     CloseButtonState, TopbarParams, bell_accent_color, draw_topbar, topbar_height_phys,
 };
 
+/// Active IME preedit text rendered inline at the cursor cell (`zwp_text_input_v3`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PreeditState {
+    pub text: String,
+    pub cursor_begin: Option<usize>,
+    pub cursor_end: Option<usize>,
+}
+
 /// Wayland buffer-space damage rectangle emitted by `render_frame_into`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DamageRect {
@@ -44,6 +52,7 @@ pub struct FrameParams<'a> {
     pub hovered_url: Option<(GridPoint, GridPoint)>,
     pub search_matches: &'a [SearchMatch],
     pub search_active: Option<usize>,
+    pub preedit: Option<&'a PreeditState>,
 }
 
 struct RowRenderContext<'a> {
@@ -53,6 +62,7 @@ struct RowRenderContext<'a> {
     hovered_url_bounds: Option<(GridPoint, GridPoint)>,
     search_matches: &'a [SearchMatch],
     search_active: Option<usize>,
+    preedit: Option<&'a PreeditState>,
     focused: bool,
     grid_origin_x: usize,
     grid_right_x: usize,
@@ -126,6 +136,7 @@ pub fn render_frame_into(
         hovered_url_bounds: params.hovered_url,
         search_matches: params.search_matches,
         search_active: params.search_active,
+        preedit: params.preedit,
         focused: params.focused,
         grid_origin_x,
         grid_right_x,
@@ -727,6 +738,12 @@ fn render_row(
         );
     }
 
+    if cursor_on_row {
+        if let Some(pe) = ctx.preedit.filter(|p| !p.text.is_empty()) {
+            render_ime_preedit(canvas, batch, ctx, pe, py);
+        }
+    }
+
     // Beam and Underline cursors paint after glyphs (and never invert glyph foreground color).
     if cursor_on_row {
         let cx = ctx.grid_origin_x + term.cursor_x * ctx.cell_w;
@@ -748,6 +765,78 @@ fn render_row(
                 );
             }
         }
+    }
+}
+
+/// Renders active IME preedit text inline at the cursor position with subtle highlight + underline.
+#[cold]
+fn render_ime_preedit(
+    canvas: &mut Canvas<'_>,
+    batch: &mut GlyphBatch<'_>,
+    ctx: &RowRenderContext<'_>,
+    preedit: &PreeditState,
+    py: usize,
+) {
+    let is_light = ctx.default_bg.is_light();
+    let pe_bg = if is_light {
+        Rgb(0xdc, 0xe0, 0xe8)
+    } else {
+        Rgb(0x31, 0x32, 0x44)
+    };
+    let pe_fg = if is_light {
+        Rgb(0x1e, 0x1e, 0x2e)
+    } else {
+        Rgb(0xcd, 0xd6, 0xf4)
+    };
+    let ul_y = py + ctx.cell_h.saturating_sub(ctx.stroke_px + 1);
+    let mut col = ctx.term.cursor_x;
+    let mut byte_off = 0usize;
+
+    for ch in preedit.text.chars() {
+        let ch_len = ch.len_utf8();
+        let w = crate::term::unicode::char_width(ch).max(1);
+        if col >= ctx.max_visible_cols {
+            break;
+        }
+        let span_cols: usize = if w == 2 && col + 1 < ctx.max_visible_cols {
+            2
+        } else {
+            1
+        };
+        let cell_x = ctx.grid_origin_x + col * ctx.cell_w;
+        let span_w = span_cols
+            .saturating_mul(ctx.cell_w)
+            .min(ctx.grid_right_x.saturating_sub(cell_x));
+        if span_w == 0 {
+            break;
+        }
+        let in_caret = preedit.cursor_begin.is_some_and(|b| {
+            let e = preedit.cursor_end.unwrap_or(b);
+            if b < e {
+                byte_off >= b && byte_off < e
+            } else {
+                byte_off == b
+            }
+        });
+        let bg = if in_caret { ctx.cursor_bg } else { pe_bg };
+        let fg = if in_caret { ctx.cursor_text_fg } else { pe_fg };
+        canvas.fill_rect(cell_x, py, span_w, ctx.cell_h, bg);
+        if !ch.is_control() && ch != ' ' {
+            batch.draw_grid_char_styled(
+                canvas,
+                cell_x,
+                py,
+                span_w,
+                ctx.cell_h,
+                ch,
+                fg,
+                Some(bg),
+                GlyphStyle::default(),
+            );
+        }
+        canvas.fill_rect(cell_x, ul_y, span_w, ctx.stroke_px, fg);
+        col += span_cols;
+        byte_off += ch_len;
     }
 }
 
@@ -773,6 +862,7 @@ mod tests {
             hovered_url: None,
             search_matches: &[],
             search_active: None,
+            preedit: None,
         }
     }
 
@@ -1463,5 +1553,44 @@ mod tests {
             },
         ));
         render_frame(&mut canvas, &mut font, params_oob);
+    }
+
+    #[test]
+    fn ime_preedit_renders_inline_at_cursor_with_underline() {
+        let mut font = FontRenderer::new(16.0).expect("init font");
+        let cell_w = font.cell_width;
+        let cell_h = font.cell_height;
+        let cols = 10;
+        let rows = 2;
+        let width = cols * cell_w;
+        let height = rows * cell_h;
+
+        let term = Terminal::new(cols, rows);
+        let preedit = PreeditState {
+            text: "ab".to_string(),
+            cursor_begin: Some(1),
+            cursor_end: Some(2),
+        };
+        let mut raw = vec![0u8; width * height * 4];
+        let mut canvas = Canvas::new(&mut raw, width, height);
+        let mut params = make_params(&term, DirtyState::all());
+        params.show_topbar = false;
+        params.padding_logical = 0;
+        params.preedit = Some(&preedit);
+        render_frame(&mut canvas, &mut font, params);
+
+        let ul_y = cell_h - 2;
+        // Col 0: non-caret preedit cell has light underline on subtle preedit background
+        assert_eq!(
+            count_color_in_rect(&canvas, 0, ul_y, cell_w, 1, Rgb(0xcd, 0xd6, 0xf4)),
+            cell_w,
+            "IME preedit cell should render underline"
+        );
+        // Col 1: caret preedit cell uses cursor_bg highlight
+        assert_eq!(
+            count_color_in_rect(&canvas, cell_w, 0, cell_w, 1, CURSOR_COLOR),
+            cell_w,
+            "IME preedit caret cell should render highlighted background"
+        );
     }
 }

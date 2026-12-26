@@ -462,7 +462,7 @@ fn unicode_wide_combining_wrap_overwrite_and_selection() {
         GridPoint { abs_row: 0, col: 0 },
         GridPoint { abs_row: 1, col: 2 },
     )));
-    assert_eq!(term.selected_text().as_deref(), Some("eabc中!"));
+    assert_eq!(term.selected_text().as_deref(), Some("e\u{0301}abc中!"));
 
     // Overwriting right spacer of wide char blanks lead cell (no orphan wide).
     parser.advance(&mut term, b"\x1b[2;2HX");
@@ -3332,4 +3332,57 @@ fn live_config_reload_updates_default_colors_and_scrollback_cap() {
 
     term.set_max_scrollback(1);
     assert_eq!(term.scrollback_len(), 1);
+}
+
+#[test]
+fn grapheme_overflow_store_preserves_clusters_for_copy_and_evicts_cleanly() {
+    let mut term = Terminal::with_config(20, 4, DEFAULT_FG, DEFAULT_BG, 2);
+    let mut parser = vte::Parser::new();
+
+    // Pure ASCII never allocates the grapheme overflow store.
+    parser.advance(&mut term, b"plain ascii\r\n");
+    assert!(term.grapheme_store.is_none());
+
+    // Combining acute accent (e + U+0301), ZWJ family emoji, and regional flag (BR).
+    parser.advance(&mut term, "e\u{0301} \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} \u{1F1E7}\u{1F1F7}".as_bytes());
+    assert!(term.grapheme_store.is_some());
+    assert_eq!(term.cell_grapheme(1, 0), Some("e\u{0301}"));
+    assert_eq!(
+        term.cell_grapheme(1, 2),
+        Some("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}")
+    );
+    assert_eq!(term.cell_grapheme(1, 5), Some("\u{1F1E7}\u{1F1F7}"));
+
+    // Selection copy preserves exact multi-codepoint UTF-8 grapheme sequences.
+    term.set_selection(Some(Selection::range(
+        GridPoint { abs_row: 1, col: 0 },
+        GridPoint { abs_row: 1, col: 6 },
+    )));
+    assert_eq!(
+        term.selected_text().as_deref(),
+        Some("e\u{0301} \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} \u{1F1E7}\u{1F1F7}")
+    );
+
+    // Overwriting cell (1, 0) clears its stale grapheme overflow entry.
+    parser.advance(&mut term, b"\x1b[2;1Hx");
+    assert_eq!(term.cell_grapheme(1, 0), None);
+    assert_eq!(
+        term.cell_grapheme(1, 2),
+        Some("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}")
+    );
+
+    // Scrollback eviction drops evicted row entries cleanly.
+    parser.advance(&mut term, b"\x1b[4;1H\r\n1\r\n2\r\n3\r\n4\r\n5\r\n");
+    assert!(
+        term.grapheme_store
+            .as_deref()
+            .is_some_and(|s| s.entries.is_empty()),
+        "evicted rows must clear their grapheme overflow entries"
+    );
+
+    // RIS clears store completely.
+    parser.advance(&mut term, "a\u{0301}".as_bytes());
+    assert!(term.grapheme_store.is_some());
+    parser.advance(&mut term, b"\x1bc");
+    assert!(term.grapheme_store.is_none());
 }

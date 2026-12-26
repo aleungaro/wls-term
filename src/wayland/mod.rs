@@ -67,7 +67,7 @@ use crate::url::{DetectedUrl, spawn_url_opener};
 
 use clipboard_state::WaylandClipboard;
 use pointer_state::{PointerState, WHEEL_LINES_PER_NOTCH};
-use protocols::FractionalScaleState;
+use protocols::{FractionalScaleState, TextInputState};
 
 pub const APP_NAME: &str = "wls-term";
 pub const INITIAL_WIDTH: u32 = 820;
@@ -496,6 +496,7 @@ pub struct App {
     pub(crate) output_state: OutputState,
     pub(crate) shm: Shm,
     pub(crate) fractional_scale: FractionalScaleState,
+    pub(crate) text_input: TextInputState,
     pub(crate) cursor_shape_manager: Option<CursorShapeManager>,
     pub(crate) clipboard: WaylandClipboard,
     pub(crate) pointer_state: PointerState,
@@ -587,6 +588,71 @@ impl App {
         let cols = (usable_w / font.cell_width).clamp(2, MAX_COLS);
         let rows = (usable_h / font.cell_height).clamp(1, MAX_ROWS);
         (cols, rows)
+    }
+
+    pub(crate) fn ime_cursor_rectangle(&self) -> (i32, i32, i32, i32) {
+        let scale_120 = self.scale_120.clamp(MIN_SCALE_120, MAX_SCALE_120);
+        let topbar_phys = topbar_height_phys(self.show_topbar, scale_120);
+        let pad_phys = scale_logical_to_phys_usize(self.padding_logical, scale_120);
+        let visual_y = self
+            .term
+            .cursor_y
+            .saturating_add(self.term.display_offset)
+            .min(self.term.rows.saturating_sub(1));
+        let px_x = pad_phys.saturating_add(self.term.cursor_x.saturating_mul(self.font.cell_width));
+        let px_y = topbar_phys
+            .saturating_add(pad_phys)
+            .saturating_add(visual_y.saturating_mul(self.font.cell_height));
+        let to_logical = |px: usize| -> i32 {
+            let scaled = (px as u64).saturating_mul(120).saturating_add(u64::from(scale_120) / 2)
+                / u64::from(scale_120);
+            i32::try_from(scaled).unwrap_or(i32::MAX)
+        };
+        (
+            to_logical(px_x),
+            to_logical(px_y),
+            to_logical(self.font.cell_width).max(1),
+            to_logical(self.font.cell_height).max(1),
+        )
+    }
+
+    pub(crate) fn mark_cursor_row_dirty_for_ime(&mut self) {
+        let vy = self.term.cursor_y.saturating_add(self.term.display_offset);
+        if vy < self.term.rows {
+            self.pending_dirty.mark_row(vy);
+        }
+        self.dirty = true;
+    }
+
+    pub(crate) fn on_ime_commit_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(ref mut st) = self.search {
+            let mut appended = false;
+            for ch in text.chars() {
+                if !ch.is_control() && st.query.chars().count() < MAX_SEARCH_QUERY_CHARS {
+                    st.query.push(ch);
+                    appended = true;
+                }
+            }
+            if appended {
+                self.recompute_search(true);
+            }
+            return;
+        }
+        if self.term.scroll_to_bottom() {
+            self.dirty_topbar = true;
+            self.dirty = true;
+        }
+        if self.term.selection.is_some() {
+            self.term.set_selection(None);
+            self.dirty = true;
+        }
+        self.write_pty(text.as_bytes());
+        if self.needs_proc_polling() {
+            self.wake_foreground_monitor();
+        }
     }
 
     pub(crate) fn on_fractional_scale_changed(&mut self, scale: u32) {
@@ -1815,6 +1881,7 @@ impl App {
                 hovered_url: self.hovered_url.as_ref().map(|h| (h.start, h.end)),
                 search_matches,
                 search_active,
+                preedit: self.text_input.active_preedit(),
             },
             &mut self.damage_buf,
         );
@@ -1878,6 +1945,8 @@ impl App {
             self.prev_focused = self.focused;
             self.prev_display_offset = self.term.display_offset;
             self.dirty = false;
+            let ime_rect = self.ime_cursor_rectangle();
+            self.text_input.update_cursor_rectangle(ime_rect);
             return true;
         }
 

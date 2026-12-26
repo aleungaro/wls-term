@@ -8,8 +8,8 @@
 
 ## Highlights
 
-- **Pure Native Wayland:** `wl_shm` double-buffered dirty-row rendering, fractional scaling (`wp_fractional_scale_v1` + `wp_viewporter`), opaque surface hint, and compositor cursor shapes.
-- **Full TUI & Unicode 16.0 Compliance:** `xterm-256color` VT parity, pure-Rust Unicode 16.0 grapheme widths, Kitty keyboard protocol, `modifyOtherKeys`, SGR mouse reporting, synchronized output (`?2026`), `OSC 7` working directory reporting, `CELL_WRAP`-aware resize reflow, and pixel-exact box/block/braille drawing.
+- **Pure Native Wayland:** `wl_shm` double-buffered dirty-row rendering, fractional scaling (`wp_fractional_scale_v1` + `wp_viewporter`), opaque surface hint, native Wayland IME (`zwp_text_input_v3`) with inline preedit and cursor-rectangle tracking, and compositor cursor shapes.
+- **Full TUI & Unicode 16.0 Compliance:** `xterm-256color` VT parity, pure-Rust Unicode 16.0 grapheme widths with lazy sparse multi-codepoint grapheme cluster preservation for selection copy, lazy multi-font fallback chain (monospace, symbols, CJK), Kitty keyboard protocol, `modifyOtherKeys`, SGR mouse reporting, synchronized output (`?2026`), `OSC 7` working directory reporting, `CELL_WRAP`-aware resize reflow, and pixel-exact box/block/braille drawing.
 - **Clipboard, Selection, Search & Clickable URLs:** Drag, double-click word, and triple-click logical-line selection with primary selection + clipboard, Wayland drag-and-drop file path pasting (`text/uri-list`), incremental scrollback search (`Ctrl+Shift+F`), `OSC 8` hyperlinks and plain-text `http(s)://` `Ctrl+Click` launching via `xdg-open`, opt-in write-only `OSC 52`, and `SIGUSR1` live config reload.
 - **Minimal Toggleable Top Bar:** Optional 28 px light/dark-harmonized header showing live CWD, active command, scrollback offset, visual `BEL`, close button (`×`), and Wayland headerbar drag/maximize/menu controls.
 - **Lightweight & Quiet:** `1.39 MiB` release binary, `~1.4 MiB` PSS, `0.0` idle wakeups/sec, 1 OS thread, 3 dynamic libs (`libxkbcommon`, `libgcc_s`, `libc`).

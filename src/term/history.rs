@@ -6,8 +6,9 @@ use crate::url::{DetectedUrl, detect_url_in_line, validate_http_url};
 
 use super::{
     CELL_STRIKETHROUGH, CELL_UNDERCURL, CELL_UNDERLINE, CELL_WIDE_SPACER, CELL_WRAP, Cell,
-    HyperlinkSpan, HyperlinkStore, MAX_HYPERLINK_SPANS, MAX_HYPERLINKS, MAX_SCROLLBACK_CELLS,
-    SearchMatch, Terminal,
+    GraphemeOverflowStore, HyperlinkSpan, HyperlinkStore, MAX_GRAPHEME_CLUSTER_BYTES,
+    MAX_GRAPHEME_ENTRIES, MAX_HYPERLINK_SPANS, MAX_HYPERLINKS, MAX_SCROLLBACK_CELLS, SearchMatch,
+    Terminal,
 };
 
 /// Maximum soft-wrapped rows traversed in each direction during plain-text/OSC 8 URL lookup.
@@ -351,11 +352,28 @@ impl Terminal {
             };
             let row_wrapped = cells.last().is_some_and(|c| c.is_wrapped());
             if c0 <= c1 && c0 < cells.len() {
-                let raw: String = cells[c0..=c1]
-                    .iter()
-                    .filter(|c| !c.is_wide_spacer())
-                    .map(|c| c.ch)
-                    .collect();
+                let raw: String = if let Some(gstore) = self.grapheme_store.as_deref() {
+                    let mono_row = self.abs_to_mono_row(abs_row);
+                    let mut buf = String::with_capacity((c1 - c0 + 1) * 2);
+                    for (offset, cell) in cells[c0..=c1].iter().enumerate() {
+                        if cell.is_wide_spacer() {
+                            continue;
+                        }
+                        let col = c0 + offset;
+                        if let Some(cluster) = gstore.get(mono_row, col) {
+                            buf.push_str(cluster);
+                        } else {
+                            buf.push(cell.ch);
+                        }
+                    }
+                    buf
+                } else {
+                    cells[c0..=c1]
+                        .iter()
+                        .filter(|c| !c.is_wide_spacer())
+                        .map(|c| c.ch)
+                        .collect()
+                };
                 let keep_trailing_spaces =
                     row_wrapped && abs_row < end.abs_row && c1 == cells.len() - 1;
                 let piece = if keep_trailing_spaces {
@@ -438,6 +456,9 @@ impl Terminal {
             if let Some(ref mut saved) = self.alt_screen {
                 if let Some(ref mut store) = saved.hyperlink_store {
                     let _ = store.evict_before_mono_row(min_mono, saved.active_hyperlink);
+                }
+                if let Some(ref mut gstore) = saved.grapheme_store {
+                    gstore.evict_before_mono_row(min_mono);
                 }
             }
         }
@@ -696,6 +717,75 @@ impl Terminal {
         if evicted > 0 {
             self.grid_op_budget = self.grid_op_budget.saturating_sub(evicted);
             self.sync_hyperlink_max_cell_key();
+        }
+        if let Some(gstore) = self.grapheme_store.as_deref_mut() {
+            gstore.evict_before_mono_row(min_mono);
+        }
+    }
+
+    /// Returns the stored multi-codepoint grapheme cluster at `(abs_row, col)`, if any.
+    #[cfg(test)]
+    pub fn cell_grapheme(&self, abs_row: usize, col: usize) -> Option<&str> {
+        let gstore = self.grapheme_store.as_deref()?;
+        let mono_row = self.abs_to_mono_row(abs_row);
+        gstore.get(mono_row, col)
+    }
+
+    /// Appends a trailing combining/ZWJ/modifier/VS codepoint to the active grapheme cluster
+    /// cell in the sparse overflow store (lazily allocating the store on first use).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn append_grapheme_codepoint(&mut self, ch: char) {
+        if !self.grapheme.valid {
+            return;
+        }
+        let row = self.grapheme.row as usize;
+        let col = self.grapheme.col as usize;
+        if row >= self.rows || col >= self.cols {
+            return;
+        }
+        let base = self.grapheme.base;
+        let mono_row = self.abs_to_mono_row(self.scrollback.len() + row);
+        let store = self
+            .grapheme_store
+            .get_or_insert_with(|| Box::new(GraphemeOverflowStore::default()));
+        store.append_codepoint(mono_row, col, base, ch);
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn clear_grapheme_cell_cold(&mut self, live_row: usize, col: usize) {
+        let mono_row = self.abs_to_mono_row(self.scrollback.len() + live_row);
+        if let Some(gstore) = self.grapheme_store.as_deref_mut() {
+            gstore.clear_cell(mono_row, col);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn clear_grapheme_range_live(
+        &mut self,
+        live_row: usize,
+        col_start: usize,
+        col_end: usize,
+    ) {
+        let mono_row = self.abs_to_mono_row(self.scrollback.len() + live_row);
+        if let Some(gstore) = self.grapheme_store.as_deref_mut() {
+            gstore.clear_range(mono_row, col_start, col_end);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn clear_grapheme_rows_live(&mut self, live_start: usize, live_end: usize) {
+        if live_start > live_end {
+            return;
+        }
+        let hist_len = self.scrollback.len();
+        let mono_start = self.abs_to_mono_row(hist_len + live_start);
+        let mono_end = self.abs_to_mono_row(hist_len + live_end);
+        if let Some(gstore) = self.grapheme_store.as_deref_mut() {
+            gstore.clear_rows(mono_start, mono_end);
         }
     }
 
@@ -1759,5 +1849,138 @@ impl HyperlinkStore {
                 self.spans[live_start + i] = s;
             }
         }
+    }
+}
+
+impl GraphemeOverflowStore {
+    #[inline]
+    pub(crate) fn get(&self, mono_row: u64, col: usize) -> Option<&str> {
+        let col_u16 = u16::try_from(col).ok()?;
+        self.entries.get(&(mono_row, col_u16)).map(Box::as_ref)
+    }
+
+    pub(crate) fn append_codepoint(
+        &mut self,
+        mono_row: u64,
+        col: usize,
+        base: char,
+        extra: char,
+    ) {
+        let Ok(col_u16) = u16::try_from(col) else {
+            return;
+        };
+        let key = (mono_row, col_u16);
+        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_GRAPHEME_ENTRIES {
+            // Evict oldest row entries to stay strictly bounded.
+            if let Some(&min_row) = self.entries.keys().map(|(r, _)| r).min() {
+                self.entries.retain(|&(r, _), _| r > min_row);
+            }
+            if self.entries.len() >= MAX_GRAPHEME_ENTRIES {
+                return;
+            }
+        }
+        if let Some(existing) = self.entries.get(&key) {
+            if existing.len().saturating_add(extra.len_utf8()) > MAX_GRAPHEME_CLUSTER_BYTES {
+                return;
+            }
+            let mut next = String::with_capacity(existing.len() + extra.len_utf8());
+            next.push_str(existing);
+            next.push(extra);
+            self.entries.insert(key, next.into_boxed_str());
+        } else {
+            let len = base.len_utf8() + extra.len_utf8();
+            if len > MAX_GRAPHEME_CLUSTER_BYTES {
+                return;
+            }
+            let mut next = String::with_capacity(len);
+            next.push(base);
+            next.push(extra);
+            self.entries.insert(key, next.into_boxed_str());
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_cell(&mut self, mono_row: u64, col: usize) {
+        if let Ok(col_u16) = u16::try_from(col) {
+            self.entries.remove(&(mono_row, col_u16));
+        }
+    }
+
+    pub(crate) fn clear_range(&mut self, mono_row: u64, col_start: usize, col_end: usize) {
+        if self.entries.is_empty() || col_start > col_end {
+            return;
+        }
+        let s = col_start.min(u16::MAX as usize) as u16;
+        let e = col_end.min(u16::MAX as usize) as u16;
+        self.entries
+            .retain(|&(r, c), _| r != mono_row || c < s || c > e);
+    }
+
+    pub(crate) fn clear_rows(&mut self, mono_start: u64, mono_end: u64) {
+        if self.entries.is_empty() || mono_start > mono_end {
+            return;
+        }
+        self.entries
+            .retain(|&(r, _), _| r < mono_start || r > mono_end);
+    }
+
+    pub(crate) fn evict_before_mono_row(&mut self, min_mono_row: u64) {
+        if self.entries.is_empty() {
+            return;
+        }
+        self.entries.retain(|&(r, _), _| r >= min_mono_row);
+    }
+
+    pub(crate) fn shift_scroll_up(&mut self, mono_top: u64, mono_bottom: u64, count: usize) {
+        if self.entries.is_empty() || mono_top > mono_bottom || count == 0 {
+            return;
+        }
+        let count_u64 = count as u64;
+        let keep_start = mono_top.saturating_add(count_u64);
+        let mut moved = Vec::new();
+        let old = std::mem::take(&mut self.entries);
+        for ((r, c), v) in old {
+            if r < mono_top || r > mono_bottom {
+                self.entries.insert((r, c), v);
+            } else if r >= keep_start {
+                moved.push(((r - count_u64, c), v));
+            }
+        }
+        for (k, v) in moved {
+            self.entries.insert(k, v);
+        }
+    }
+
+    pub(crate) fn shift_scroll_down(&mut self, mono_top: u64, mono_bottom: u64, count: usize) {
+        if self.entries.is_empty() || mono_top > mono_bottom || count == 0 {
+            return;
+        }
+        let count_u64 = count as u64;
+        let drop_start = mono_bottom
+            .saturating_add(1)
+            .saturating_sub(count_u64)
+            .max(mono_top);
+        let mut moved = Vec::new();
+        let old = std::mem::take(&mut self.entries);
+        for ((r, c), v) in old {
+            if r < mono_top || r > mono_bottom {
+                self.entries.insert((r, c), v);
+            } else if r < drop_start {
+                moved.push(((r.saturating_add(count_u64), c), v));
+            }
+        }
+        for (k, v) in moved {
+            self.entries.insert(k, v);
+        }
+    }
+
+    pub(crate) fn clip_to_grid(&mut self, mono_live_start: u64, new_cols: usize, new_rows: usize) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let max_mono_row = mono_live_start.saturating_add(new_rows as u64);
+        self.entries.retain(|&(r, c), _| {
+            r < mono_live_start || (r < max_mono_row && (c as usize) < new_cols)
+        });
     }
 }

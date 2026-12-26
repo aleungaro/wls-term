@@ -39,6 +39,20 @@ pub(crate) const MAX_HYPERLINKS: usize = 512;
 /// Maximum `OSC 8` hyperlink cell spans retained per screen buffer.
 pub(crate) const MAX_HYPERLINK_SPANS: usize = 4096;
 
+/// Maximum sparse multi-codepoint grapheme cluster overflow entries retained per screen buffer.
+pub(crate) const MAX_GRAPHEME_ENTRIES: usize = 8192;
+
+/// Maximum UTF-8 byte length stored for a single cell's multi-codepoint grapheme cluster.
+pub(crate) const MAX_GRAPHEME_CLUSTER_BYTES: usize = 64;
+
+/// Lazily boxed sparse overflow store for multi-codepoint grapheme clusters (combining marks,
+/// ZWJ emoji, skin-tone modifiers, regional flags, variation selectors) keeping
+/// `size_of::<Cell>() == 12` and allocating zero bytes on pure ASCII/single-codepoint text.
+#[derive(Default)]
+pub(crate) struct GraphemeOverflowStore {
+    pub(crate) entries: HashMap<(u64, u16), Box<str>>,
+}
+
 /// Sparse cell span carrying an `OSC 8` hyperlink ID (keeps `size_of::<Cell>() == 12`).
 ///
 /// Uses monotonic row coordinates (`scrollback_evicted_rows + abs_row`) so scrollback eviction
@@ -430,6 +444,7 @@ struct SavedScreen {
     kitty_kbd_len: u8,
     active_hyperlink: Option<u32>,
     hyperlink_store: Option<Box<HyperlinkStore>>,
+    grapheme_store: Option<Box<GraphemeOverflowStore>>,
 }
 
 /// Core 2D character grid, compact scrollback ring buffer, selection, and cursor state.
@@ -496,6 +511,7 @@ pub struct Terminal {
     pub(crate) scrollback_evicted_rows: u64,
     pub(crate) hyperlink_max_cell_key: u64,
     pub(crate) hyperlink_store: Option<Box<HyperlinkStore>>,
+    pub(crate) grapheme_store: Option<Box<GraphemeOverflowStore>>,
     dirty_rows: [u64; 4],
     all_dirty: bool,
     alt_screen: Option<Box<SavedScreen>>,
@@ -598,6 +614,7 @@ impl Terminal {
             scrollback_evicted_rows: 0,
             hyperlink_max_cell_key: 0,
             hyperlink_store: None,
+            grapheme_store: None,
             dirty_rows: [0; 4],
             all_dirty: true,
             alt_screen: None,
@@ -942,6 +959,7 @@ impl Terminal {
         self.scrollback_evicted_rows = 0;
         self.hyperlink_max_cell_key = 0;
         self.hyperlink_store = None;
+        self.grapheme_store = None;
         self.dirty_rows = [0; 4];
         self.clean_reset = true;
         self.mark_all_dirty();
@@ -1337,6 +1355,14 @@ impl Terminal {
             }
             self.sync_hyperlink_max_cell_key();
         }
+        if let Some(ref mut gstore) = self.grapheme_store {
+            gstore.clip_to_grid(mono_live_start, new_cols, new_rows);
+        }
+        if let Some(ref mut saved) = self.alt_screen {
+            if let Some(ref mut gstore) = saved.grapheme_store {
+                gstore.clip_to_grid(mono_live_start, new_cols, new_rows);
+            }
+        }
 
         self.clean_reset = false;
         self.mark_all_dirty();
@@ -1372,6 +1398,15 @@ impl Terminal {
                 }
             }
             self.sync_hyperlink_max_cell_key();
+        }
+        if self.grapheme_store.is_some() {
+            let mono_live_start = self.abs_to_mono_row(self.scrollback.len());
+            if let Some(ref mut gstore) = self.grapheme_store {
+                gstore.clear_rows(
+                    mono_live_start,
+                    mono_live_start.saturating_add(old_rows.saturating_sub(1) as u64),
+                );
+            }
         }
 
         let row_used_len = |row: &[Cell]| -> usize {
@@ -1669,13 +1704,25 @@ impl Terminal {
             }
             if !self.is_alt_screen() && self.max_scrollback == 0 {
                 self.advance_evicted_rows(count);
-            } else if self.is_alt_screen() && self.hyperlink_max_cell_key != 0 {
-                let mono_top = self.abs_to_mono_row(self.scrollback.len());
-                self.shift_hyperlinks_scroll_up(
-                    mono_top,
-                    mono_top.saturating_add((self.rows - 1) as u64),
-                    count,
-                );
+            } else if self.is_alt_screen() {
+                if self.hyperlink_max_cell_key != 0 {
+                    let mono_top = self.abs_to_mono_row(self.scrollback.len());
+                    self.shift_hyperlinks_scroll_up(
+                        mono_top,
+                        mono_top.saturating_add((self.rows - 1) as u64),
+                        count,
+                    );
+                }
+                if self.grapheme_store.is_some() {
+                    let mono_top = self.abs_to_mono_row(self.scrollback.len());
+                    if let Some(ref mut gstore) = self.grapheme_store {
+                        gstore.shift_scroll_up(
+                            mono_top,
+                            mono_top.saturating_add((self.rows - 1) as u64),
+                            count,
+                        );
+                    }
+                }
             }
             self.mark_all_dirty();
             return;
@@ -1696,6 +1743,14 @@ impl Terminal {
             let mono_bot = self.abs_to_mono_row(hist_len + bottom);
             if self.hyperlink_max_cell_key > (mono_top << 16) {
                 self.shift_hyperlinks_scroll_up(mono_top, mono_bot, count);
+            }
+        }
+        if self.grapheme_store.is_some() {
+            let hist_len = self.scrollback.len();
+            let mono_top = self.abs_to_mono_row(hist_len + top);
+            let mono_bot = self.abs_to_mono_row(hist_len + bottom);
+            if let Some(ref mut gstore) = self.grapheme_store {
+                gstore.shift_scroll_up(mono_top, mono_bot, count);
             }
         }
         for r in top..=bottom {
@@ -1757,6 +1812,16 @@ impl Terminal {
                     );
                 }
             }
+            if self.grapheme_store.is_some() {
+                let mono_top = self.abs_to_mono_row(self.scrollback.len());
+                if let Some(ref mut gstore) = self.grapheme_store {
+                    gstore.shift_scroll_down(
+                        mono_top,
+                        mono_top.saturating_add((self.rows - 1) as u64),
+                        count,
+                    );
+                }
+            }
             self.mark_all_dirty();
             return;
         }
@@ -1777,6 +1842,14 @@ impl Terminal {
             let mono_bot = self.abs_to_mono_row(hist_len + bottom);
             if self.hyperlink_max_cell_key > (mono_top << 16) {
                 self.shift_hyperlinks_scroll_down(mono_top, mono_bot, count);
+            }
+        }
+        if self.grapheme_store.is_some() {
+            let hist_len = self.scrollback.len();
+            let mono_top = self.abs_to_mono_row(hist_len + top);
+            let mono_bot = self.abs_to_mono_row(hist_len + bottom);
+            if let Some(ref mut gstore) = self.grapheme_store {
+                gstore.shift_scroll_down(mono_top, mono_bot, count);
             }
         }
         for r in top..=bottom {
@@ -1856,6 +1929,7 @@ impl Terminal {
                 kitty_kbd_len: self.kitty_kbd_len,
                 active_hyperlink: self.active_hyperlink.take(),
                 hyperlink_store: self.hyperlink_store.take(),
+                grapheme_store: self.grapheme_store.take(),
             }));
             self.hyperlink_max_cell_key = 0;
             self.selection = None;
@@ -1931,6 +2005,7 @@ impl Terminal {
             self.kitty_kbd_len = saved.kitty_kbd_len;
             self.active_hyperlink = saved.active_hyperlink;
             self.hyperlink_store = saved.hyperlink_store;
+            self.grapheme_store = saved.grapheme_store;
             self.sync_hyperlink_max_cell_key();
             self.grapheme.invalidate();
             self.mark_all_dirty();

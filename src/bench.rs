@@ -155,6 +155,7 @@ pub fn run_bench(mem_only: bool) -> Result<(), String> {
                     hovered_url: None,
                     search_matches: &[],
                     search_active: None,
+                    preedit: None,
                 },
                 &mut damage,
             );
@@ -183,6 +184,7 @@ pub fn run_bench(mem_only: bool) -> Result<(), String> {
                     hovered_url: None,
                     search_matches: &[],
                     search_active: None,
+                    preedit: None,
                 },
                 &mut damage,
             );
@@ -251,6 +253,7 @@ fn run_mem_bench() -> Result<(), String> {
             hovered_url: None,
             search_matches: &[],
             search_active: None,
+            preedit: None,
         },
         &mut damage,
     );

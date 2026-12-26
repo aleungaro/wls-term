@@ -1,4 +1,4 @@
-.TH WLS-TERM 1 "2026-12-26" "wls-term 1.16.0" "User Commands"
+.TH WLS-TERM 1 "2026-12-26" "wls-term 1.17.0" "User Commands"
 .SH NAME
 wls-term \- Wayland Simple Term, a minimal native Wayland terminal emulator
 .SH SYNOPSIS
@@ -14,8 +14,10 @@ wls-term \- Wayland Simple Term, a minimal native Wayland terminal emulator
 is a lightweight, single-threaded native Wayland terminal emulator written in
 Rust with
 .B wl_shm
-rendering, memory-mapped TrueType fonts, pixel-exact box/block/braille drawing,
-and a minimal flat header bar.
+rendering, memory-mapped TrueType fonts with a lazy multi-font fallback chain,
+native Wayland IME (\fBzwp_text_input_v3\fR) preedit support, sparse
+multi-codepoint grapheme cluster preservation, pixel-exact box/block/braille
+drawing, and a minimal flat header bar.
 .SH OPTIONS
 .TP
 .BR \-c ", " \-\-config " " \fIPATH\fR

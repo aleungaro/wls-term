@@ -2,6 +2,12 @@
 
 Notable highlights for each release of **wls-term** (formerly `niri-term`).
 
+## v1.17.0 (2026-12-26)
+- **Tier 3 Strategic IME, Grapheme Cluster Fidelity & Multi-Font Fallback:**
+  - **Native Wayland IME (`zwp_text_input_v3`):** Bound `zwp_text_input_manager_v3` per seat with double-buffered `preedit_string`/`commit_string`/`done` handling, logical cursor-rectangle reporting for IME candidate windows, and cold-path inline underlined preedit rendering at the cursor cell (`0` overhead when no IME is active).
+  - **Sparse `GraphemeOverflowStore`:** Added a lazily boxed `(mono_row, col) -> Box<str>` overflow store (preserving `size_of::<Cell>() == 12`, `size_of::<Terminal>() <= 680`, and zero allocation on ASCII) that retains full multi-codepoint combining marks, ZWJ emoji sequences, skin-tone modifiers, variation selectors, and regional flags for lossless clipboard selection copy, with bounded eviction on overwrite, erase, scrollback eviction, resize, and `RIS`.
+  - **Multi-Font Fallback Chain:** Upgraded `FontRenderer` from a single fallback file to a lazy, deduplicated, RSS-bounded (`<= 6` files) multi-font fallback chain covering broad Unicode monospace, symbols/math, and CJK fonts without adding any new crates (strict 6-crate ceiling preserved; `ttf-parser` → `read-fonts` migration remains deferred pending crates.io dependency update).
+
 ## v1.16.0 (2026-12-26)
 - **Tier 2 Performance, Daily-Driver UX & Reproducible Benchmarks:**
   - **Renderer & Rasterizer Optimizations:** Eliminated full-repaint framebuffer double-write in `render_frame_into()` (margins painted directly; Pass 1 paints all visible column runs including `default_bg`) and reused a persistent `raster_scratch: Vec<f32>` buffer across `FontRenderer` / `GlyphBatch` / `CoverageBuilder` (`0` per-glyph heap allocations during rasterization).

@@ -742,6 +742,9 @@ impl Terminal {
                 self.clear_hyperlink_cell_cold(mono_row, cx);
             }
         }
+        if self.grapheme_store.is_some() {
+            self.clear_grapheme_cell_cold(cy, cx);
+        }
         self.mark_live_row_dirty(cy);
 
         if cx + 1 < self.cols {
@@ -811,6 +814,9 @@ impl Terminal {
         } else {
             self.record_hyperlink_span_mono(mono_row, cx, cx, id);
         }
+        if self.grapheme_store.is_some() {
+            self.clear_grapheme_cell_cold(cy, cx);
+        }
 
         self.mark_live_row_dirty(cy);
 
@@ -852,6 +858,7 @@ impl Terminal {
                 {
                     self.grapheme.zwj_pending = true;
                     self.grapheme.ri_open = false;
+                    self.append_grapheme_codepoint(ch);
                 }
                 return;
             }
@@ -863,27 +870,28 @@ impl Terminal {
                     || is_zwj_joinable(ch)
                 {
                     self.grapheme.zwj_pending = false;
+                    self.append_grapheme_codepoint(ch);
                     return;
                 }
                 self.grapheme.zwj_pending = false;
             }
 
             if ch == '\u{FE0F}' {
-                if self.grapheme.valid
-                    && self.grapheme.width == 1
-                    && is_vs16_widening(self.grapheme.base)
-                {
-                    self.widen_last_grapheme();
+                if self.grapheme.valid {
+                    if self.grapheme.width == 1 && is_vs16_widening(self.grapheme.base) {
+                        self.widen_last_grapheme();
+                    }
+                    self.append_grapheme_codepoint(ch);
                 }
                 return;
             }
 
             if ch == '\u{FE0E}' {
-                if self.grapheme.valid
-                    && self.grapheme.width == 2
-                    && is_vs15_narrowing(self.grapheme.base)
-                {
-                    self.narrow_last_grapheme();
+                if self.grapheme.valid {
+                    if self.grapheme.width == 2 && is_vs15_narrowing(self.grapheme.base) {
+                        self.narrow_last_grapheme();
+                    }
+                    self.append_grapheme_codepoint(ch);
                 }
                 return;
             }
@@ -894,6 +902,7 @@ impl Terminal {
                     && matches!(self.grapheme.base, '0'..='9' | '#' | '*')
                 {
                     self.widen_last_grapheme();
+                    self.append_grapheme_codepoint(ch);
                 }
                 return;
             }
@@ -901,10 +910,12 @@ impl Terminal {
             if is_emoji_modifier(ch) && self.grapheme.valid {
                 if self.grapheme.width == 2 {
                     self.grapheme.ri_open = false;
+                    self.append_grapheme_codepoint(ch);
                     return;
                 }
                 if self.grapheme.width == 1 && is_vs16_widening(self.grapheme.base) {
                     self.widen_last_grapheme();
+                    self.append_grapheme_codepoint(ch);
                     return;
                 }
             }
@@ -912,6 +923,7 @@ impl Terminal {
             if is_regional_indicator(ch) {
                 if self.grapheme.valid && self.grapheme.ri_open {
                     self.grapheme.ri_open = false;
+                    self.append_grapheme_codepoint(ch);
                     return;
                 }
                 self.print_with_width(ch, 2, true);
@@ -922,6 +934,38 @@ impl Terminal {
         let width = char_width(ch);
         if width == 0 {
             self.grapheme.ri_open = false;
+            if !ch.is_control() {
+                if !self.grapheme.valid {
+                    let prev_col = if self.wrap_next {
+                        Some(self.cols - 1)
+                    } else if self.cursor_x > 0 {
+                        Some(self.cursor_x - 1)
+                    } else {
+                        None
+                    };
+                    if let Some(mut col) = prev_col {
+                        let row = self.row_cells(self.cursor_y);
+                        if row[col].is_wide_spacer() && col > 0 && row[col - 1].is_wide() {
+                            col -= 1;
+                        }
+                        let base_cell = row[col];
+                        if base_cell.ch != ' ' && base_cell.ch != '\0' {
+                            self.grapheme = GraphemeState {
+                                base: base_cell.ch,
+                                row: self.cursor_y as u16,
+                                col: col as u16,
+                                width: if base_cell.is_wide() { 2 } else { 1 },
+                                zwj_pending: false,
+                                ri_open: false,
+                                valid: true,
+                            };
+                        }
+                    }
+                }
+                if self.grapheme.valid {
+                    self.append_grapheme_codepoint(ch);
+                }
+            }
             return;
         }
         self.print_with_width(ch, width, false);
@@ -1028,6 +1072,9 @@ impl Terminal {
         }
 
         let span_end = cx + (actual_width as usize) - 1;
+        if self.grapheme_store.is_some() {
+            self.clear_grapheme_range_live(cy, cx, span_end);
+        }
         if let Some(id) = self.active_hyperlink {
             let mono_row = self.abs_to_mono_row(self.scrollback.len() + cy);
             self.record_hyperlink_span_mono(mono_row, cx, span_end, id);
@@ -1679,12 +1726,21 @@ impl Perform for Terminal {
                             self.grid_top = 0;
                             self.cells.fill(blank);
                             self.clear_hyperlink_rows(hist_len, hist_len + self.rows - 1);
+                            if self.grapheme_store.is_some() {
+                                self.clear_grapheme_rows_live(0, self.rows - 1);
+                            }
                             self.mark_all_dirty();
                         } else {
                             self.clear_wide_overlap_at(cy, cx);
                             self.row_cells_mut(cy)[cx..].fill(blank);
                             for r in (cy + 1)..self.rows {
                                 self.row_cells_mut(r).fill(blank);
+                            }
+                            if self.grapheme_store.is_some() {
+                                self.clear_grapheme_range_live(cy, cx, self.cols - 1);
+                                if cy + 1 < self.rows {
+                                    self.clear_grapheme_rows_live(cy + 1, self.rows - 1);
+                                }
                             }
                             if self.hyperlink_max_cell_key != 0 {
                                 let mono_row = self.abs_to_mono_row(hist_len + cy);
@@ -1711,6 +1767,12 @@ impl Perform for Terminal {
                             self.row_cells_mut(r).fill(blank);
                         }
                         self.row_cells_mut(cy)[..=cx].fill(blank);
+                        if self.grapheme_store.is_some() {
+                            if cy > 0 {
+                                self.clear_grapheme_rows_live(0, cy - 1);
+                            }
+                            self.clear_grapheme_range_live(cy, 0, cx);
+                        }
                         if self.hyperlink_max_cell_key != 0 {
                             let mono_start = self.abs_to_mono_row(hist_len);
                             if self.hyperlink_max_cell_key > (mono_start << 16) {
@@ -1728,6 +1790,9 @@ impl Perform for Terminal {
                         self.grid_top = 0;
                         self.cells.fill(blank);
                         self.clear_hyperlink_rows(hist_len, hist_len + self.rows - 1);
+                        if self.grapheme_store.is_some() {
+                            self.clear_grapheme_rows_live(0, self.rows - 1);
+                        }
                         self.mark_all_dirty();
                     }
                     3 => self.clear_scrollback(),
@@ -1773,6 +1838,14 @@ impl Perform for Terminal {
                         }
                     }
                 }
+                if self.grapheme_store.is_some() {
+                    match mode {
+                        0 => self.clear_grapheme_range_live(cy, cx, self.cols - 1),
+                        1 => self.clear_grapheme_range_live(cy, 0, cx),
+                        2 => self.clear_grapheme_rows_live(cy, cy),
+                        _ => {}
+                    }
+                }
                 self.mark_live_row_dirty(cy);
             }
             'X' => {
@@ -1792,6 +1865,9 @@ impl Perform for Terminal {
                 }
                 let row = self.row_cells_mut(cy);
                 row[cx..end].fill(blank);
+                if end > cx && self.grapheme_store.is_some() {
+                    self.clear_grapheme_range_live(cy, cx, end - 1);
+                }
                 if end > cx && self.hyperlink_max_cell_key != 0 {
                     let mono_row = self.abs_to_mono_row(self.scrollback.len() + cy);
                     if self.hyperlink_max_cell_key > Self::pack_cell_key(mono_row, cx) {
