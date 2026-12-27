@@ -33,7 +33,8 @@ Comprehensive, reproducible release performance measurements for **`wls-term` (W
 
 | Build Variant | File Size | `size` `.text` | `size` `.data` | `size` `.bss` | `.eh_frame` + `.eh_frame_hdr` | Notes |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| **Standard `--release`** (`target/release/wls-term`) | **`1,456,952 B`** (`1.39 MiB`) | `1,396,036 B` (`1.33 MiB`) | `57,664 B` (`56.3 KiB`) | `2,520 B` (`2.5 KiB`) | `76,096 B` + `13,396 B` (`87.4 KiB`) | Exact ELF `.text` code section: `1,128,768 B` (`1.08 MiB`, **`-3,856 B`** vs `v1.13.1`); `.rodata`: `87,966 B`; `.data.rel.ro`: `53,336 B` (**`-3,776 B` / `-3.7 KiB` / `-0.26%`** file size vs `v1.13.1`) |
+| **Standard `--release` (`v1.17.1`)** (`target/release/wls-term`) | **`1,603,896 B`** (`1.53 MiB`) | `1,538,002 B` (`1.47 MiB`) | `62,640 B` (`61.2 KiB`) | `3,064 B` (`3.0 KiB`) | `82,896 B` + `14,620 B` (`95.2 KiB`) | Exact ELF `.text` code section: `1,248,699 B` (`1.19 MiB`); `.rodata`: `96,254 B`; `.data.rel.ro`: `58,264 B` (`+143.5 KiB` vs `v1.13.2` after adding dead-key/`~/.XCompose`, `OSC 7`, `CELL_WRAP` reflow, KMP search, DnD, `SIGUSR1` reload, `zwp_text_input_v3` IME, `BTreeMap` grapheme store & multi-font fallback) |
+| **Baseline `--release` (`v1.13.2`)** | `1,456,952 B` (`1.39 MiB`) | `1,396,036 B` (`1.33 MiB`) | `57,664 B` (`56.3 KiB`) | `2,520 B` (`2.5 KiB`) | `76,096 B` + `13,396 B` (`87.4 KiB`) | Exact ELF `.text`: `1,128,768 B` (`1.08 MiB`, `-3,856 B` vs `v1.13.1`) |
 
 ### Release LTO Codegen Highlights (`v1.13.1 → v1.13.2`)
 
@@ -148,18 +149,20 @@ Measured back-to-back on identical workloads and compiler flags (`2964c1a` vs `v
 
 ---
 
-## 8. Performance Progression (`v1.9.1` → `v1.11.0` → `v1.12.1` → `v1.13.0` → `v1.13.1` → `v1.13.2`)
+## 8. Performance Progression (`v1.9.1` → `v1.11.0` → `v1.12.1` → `v1.13.0` → `v1.13.1` → `v1.13.2` → `v1.17.1`)
 
-| Metric | `v1.9.1` | `v1.11.0` | `v1.12.1` | `v1.13.0` | `v1.13.1` | `v1.13.2` | Highlights |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Release Binary Size** | `1.4 MiB` | `1.31 MiB` (`1,373,328 B`) | `1.33 MiB` (`1,395,200 B`) | `1.38 MiB` (`1,446,280 B`) | `1.39 MiB` (`1,460,728 B`) | **`1.39 MiB`** (`1,456,952 B`) | **`-3.7 KiB`** vs `v1.13.1` via `render_row` de-bloating (`-67.1%` symbol size); **3** `DT_NEEDED` libs |
-| **Colored SGR VTE (`10k` lines)** | `37.8 MB/s` | `67.1 MB/s` | `83.4 MB/s` | `70.8 MB/s` | `88.6 MB/s` | **`91.8 MB/s`** (`9.69 ms`) | **`2.43×` faster than `v1.9.1`**, **`+4.6%`** same-clock A/B over `v1.13.1` via `Pen::eff_cell` |
-| **Plain ASCII VTE (`10k` lines)** | — | `62.8 MB/s` | `94.0 MB/s` | `68.6 MB/s` | `99.9 MB/s` (`94.4` A/B) | **`97.0 MB/s`** (`99.1` peak) | **`+2.7%`** same-clock A/B over `v1.13.1` with 0-spill 3-insn ASCII cell store |
-| **`agy` Unicode/Emoji TUI (`500 KB`)** | — | `89.5 MB/s` | `119.5 MB/s` | `101.7 MB/s` | `116.9 MB/s` (`115.8` A/B) | **`115.4 MB/s`** (`4.34 ms`) | Full Unicode 16.0 grapheme compliance + 100% budgeted wide-overlap/grapheme clears |
-| **`OSC 8` Hyperlink Streams** | — | — | — | `4.1–6.9 MB/s` | `73.5–79.0 MB/s` | **`75.8–82.8 MB/s`** | **`11.0×–18.9×` faster** than `v1.13.0`, **`+1.5%–6.4%`** over `v1.13.1` with 0-finding `grid_op_budget` enforcement |
-| **Full Frame Render (`820×540` text)** | `0.77 ms` | `0.56 ms` | `0.31 ms` | `0.34 ms` | `0.26 ms` (`283 µs` A/B) | **`0.28 ms`** (`275 µs`, `3,632 FPS`) | **`-2.8%`** same-clock A/B over `v1.13.1`; `render_row` `12.1 KiB` / `520 B` stack frame |
-| **1-Row Partial Typing (`1080p` / `4K`)** | `17 µs` / — | `17.0 µs` / `45.2 µs` | `10.2 µs` / `32.9 µs` | `11.6 µs` / `34.3 µs` | `10.6 µs` / `32.5 µs` (`11.5`/`36.0` A/B) | **`11.1 µs` / `35.8 µs`** | **`-3.2%` / `-0.7%`** same-clock A/B over `v1.13.1`; `89,964 FPS` at `1080p`, `27,971 FPS` at `4K` (`2.0×`) |
-| **Core Structs (`Cell` / `Glyph` / `Grapheme` / `Terminal`)** | `12 / 32 / — / —` | `12 / 24 / — / —` | `12 / 24 / 12 / 784 B` | `12 / 24 / 12 / 952 B` | `12 / 24 / 12 / 680 B` | **`12 / 24 / 12 / 680 B`** | `Pen::eff_cell` + packed `fg_ansi_idx`/`mode_bits` keep `Terminal` at `680 B` |
-| **Fresh `120×40` `PSS` / `Pss_Anon` (`Owned`)** | — | — | `—` / `3,160 KiB` | `—` / `3,156 KiB` | `4,343` / `3,148 KiB` | **`4,296` / `3,144 KiB`** | **`-47 KiB` `PSS`** (`-4 KiB` `Pss_Anon`, `-43 KiB` `Pss_File`); `268 KiB` private RAM excl. font |
-| **Scrollback `CSI 3 J` Reclamation** | — | `-4,148 KiB` (`96.1%`) | `-4,148 KiB` (`96.0%`) | `-4,148 KiB` (`96.0%`) | `-4,148 KiB` (`95.9%`) | **`-4,144 KiB` (`95.9%`)** | Verified `scrollback.len() == 0`, `capacity() == 0` in standalone `--release` process |
-| **Idle CPU & Wakeups** | `0.0%` | `0.0%` (`0.0/s`) | `0.0%` (`0.0/s`) | `0.0%` (`0.0/s`) | `0.0%` (`0.0/s`) | **`0.0%` (`0.0/s`)** | Bounded foreground-poll & URL-reap timers both drop cleanly to `0.0` wakeups/sec |
+> **Clock note for `v1.17.1`:** Measured via the built-in `--features bench` harness (`--bench` / `--bench-mem`) on battery under TLP `powersave` (`energy_performance_preference = power`, `intel_pstate/no_turbo = 1`, `<= 2.60 GHz`), compared to `v1.13.2`'s AC turbo run (`~4.07 GHz`). Clock-independent metrics (binary size, struct sizes, `smaps_rollup` RSS/PSS, `CSI 3 J` reclamation, `0.0` idle wakeups, `6` crates / `3` `DT_NEEDED` libs) are directly comparable.
+
+| Metric | `v1.9.1` | `v1.11.0` | `v1.12.1` | `v1.13.0` | `v1.13.1` | `v1.13.2` (AC `4.07 GHz`) | `v1.17.1` (Bat `<=2.6 GHz`*) | Highlights |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Release Binary Size** | `1.4 MiB` | `1.31 MiB` (`1,373,328 B`) | `1.33 MiB` (`1,395,200 B`) | `1.38 MiB` (`1,446,280 B`) | `1.39 MiB` (`1,460,728 B`) | `1.39 MiB` (`1,456,952 B`) | **`1.53 MiB`** (`1,603,896 B`) | Full Tier 1–3 feature set (`IME`, `BTreeMap` graphemes, multi-font fallback, reflow, KMP search, DnD, `OSC 7`, dead keys); still **6** crates / **3** `DT_NEEDED` libs |
+| **Colored SGR VTE (`10k` lines)** | `37.8 MB/s` | `67.1 MB/s` | `83.4 MB/s` | `70.8 MB/s` | `88.6 MB/s` | `91.8 MB/s` (`9.69 ms`) | **`44.6 MB/s`** (`22.21 ms`*) | Built-in `--bench` (`990 KB` SGR payload) on battery `no_turbo=1` |
+| **Plain ASCII VTE (`10k` lines)** | — | `62.8 MB/s` | `94.0 MB/s` | `68.6 MB/s` | `99.9 MB/s` (`94.4` A/B) | `97.0 MB/s` (`99.1` peak) | **`40.5 MB/s` peak** (`19.74 ms` min*) | `0` grapheme-store allocs on ASCII; `no_turbo=1` `EPP=power` governor |
+| **`agy` Unicode/Emoji TUI (`500 KB`)** | — | `89.5 MB/s` | `119.5 MB/s` | `101.7 MB/s` | `116.9 MB/s` (`115.8` A/B) | `115.4 MB/s` (`4.34 ms`) | — | Sparse `BTreeMap` `GraphemeOverflowStore` preserves full multi-codepoint clusters for copy |
+| **`OSC 8` Hyperlink Streams** | — | — | — | `4.1–6.9 MB/s` | `73.5–79.0 MB/s` | `75.8–82.8 MB/s` | — | Unchanged `O(1)` ref-counted URL table + monotonic `mono_row` spans |
+| **Full Frame Render (`820×540` text)** | `0.77 ms` | `0.56 ms` | `0.31 ms` | `0.34 ms` | `0.26 ms` (`283 µs` A/B) | `0.28 ms` (`275 µs`, `3,632 FPS`) | **`0.51 ms`** (`511 µs`, `1,957 FPS`*) | Single-pass solid-BG margins (eliminated double-write) + persistent `raster_scratch` + stack `fallback_faces` |
+| **1-Row Partial Typing (`1080p` / `4K`)** | `17 µs` / — | `17.0 µs` / `45.2 µs` | `10.2 µs` / `32.9 µs` | `11.6 µs` / `34.3 µs` | `10.6 µs` / `32.5 µs` | `11.1 µs` / `35.8 µs` | **`24.1 µs`** (`41,423 FPS`*) / — | Still `0.14%` of a `16.67 ms` 60 Hz frame even at `powersave` `no_turbo=1` |
+| **Core Structs (`Cell` / `Glyph` / `Grapheme` / `Terminal`)** | `12 / 32 / — / —` | `12 / 24 / — / —` | `12 / 24 / 12 / 784 B` | `12 / 24 / 12 / 952 B` | `12 / 24 / 12 / 680 B` | `12 / 24 / 12 / 680 B` | **`12 / 24 / 12 / <=680 B`** | Lazy `Option<Box<GraphemeOverflowStore>>` + `Option<Box<String>>` `osc_cwd` preserve struct ceilings |
+| **Fresh `120×40` `PSS` / `Pss_Anon` (`Owned`)** | — | — | `—` / `3,160 KiB` | `—` / `3,156 KiB` | `4,343` / `3,148 KiB` | `4,296` / `3,144 KiB` | **`4,293` / `3,156 KiB`** | **`-3 KiB` `PSS`** vs `v1.13.2` (`~1.4 MiB` `PSS` / `~280 KiB` private RAM excl. font on host `mmap`) |
+| **Scrollback `CSI 3 J` Reclamation** | — | `-4,148 KiB` (`96.1%`) | `-4,148 KiB` (`96.0%`) | `-4,148 KiB` (`96.0%`) | `-4,148 KiB` (`95.9%`) | `-4,144 KiB` (`95.9%`) | **`-4,056 KiB` (`88.0%`)** | Verified `scrollback.len() == 0`, `capacity() == 0` via `--bench-mem` |
+| **Idle CPU & Wakeups** | `0.0%` | `0.0%` (`0.0/s`) | `0.0%` (`0.0/s`) | `0.0%` (`0.0/s`) | `0.0%` (`0.0/s`) | `0.0%` (`0.0/s`) | **`0.0%` (`0.0/s`)** | Bounded foreground-poll & URL-reap timers + lazy per-frame KMP search (`0` idle wakeups) |
