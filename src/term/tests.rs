@@ -1040,21 +1040,32 @@ fn grid_op_budget_exhaustion_refill_clean_ris_and_alt_cache_reuse() {
     );
     assert_eq!(row_text(term.visible_row(0)), "");
 
-    // 2) alt_cells_cache pointer reuse across ?1049h / ?1049l cycles.
+    // 2) alt_cells_cache reclamation on ?1049l/?1047l vs preserved pointer reuse on ?47h/?47l.
     parser.advance(&mut term, b"PRIMARY");
-    parser.advance(&mut term, b"\x1b[?1049hALT1");
+    parser.advance(&mut term, b"\x1b[?47h\x1b[HALT1");
     assert!(term.is_alt_screen());
     let alt_ptr_1 = term.cells.as_ptr();
-    parser.advance(&mut term, b"\x1b[?1049l");
+    parser.advance(&mut term, b"\x1b[?47l");
     assert!(!term.is_alt_screen());
+    assert!(term.alt_cells_cache.is_some());
     assert_eq!(row_text(term.visible_row(0)), "PRIMARY");
 
-    parser.advance(&mut term, b"\x1b[?1049h");
+    parser.advance(&mut term, b"\x1b[?47h");
     assert!(term.is_alt_screen());
     assert_eq!(term.cells.as_ptr(), alt_ptr_1);
-    // Reused alt buffer must be freshly cleared.
-    assert_eq!(row_text(term.visible_row(0)), "");
+    assert_eq!(row_text(term.visible_row(0)), "ALT1");
+    parser.advance(&mut term, b"\x1b[?47l");
+
+    // ?1049l and ?1047l (clear_alt_on_leave == true) drop unpreserved alt_cells_cache immediately.
+    parser.advance(&mut term, b"\x1b[?1049hALT2");
+    assert!(term.is_alt_screen());
     parser.advance(&mut term, b"\x1b[?1049l");
+    assert!(!term.is_alt_screen());
+    assert!(
+        term.alt_cells_cache.is_none(),
+        "?1049l must drop unpreserved alt_cells_cache immediately to reclaim memory"
+    );
+    assert_eq!(row_text(term.visible_row(0)), "PRIMARY");
 
     // 3) grid_op_budget exhaustion & refill across bulk ops (CSI 2J, scroll, alt screen, ESC c).
     // 1024 * 512 = 524_288 cells per full-grid op; 8_388_608 / 524_288 = 16 ops exhaust budget.
@@ -2395,8 +2406,14 @@ fn csi_0j_home_fast_path_and_alt_cells_cache_cleanup() {
             .all(|c| c.ch == ' ' && c.bg == bce_bg && !c.is_wide() && !c.is_wide_spacer())
     );
 
-    // Enter & leave alt screen so alt_cells_cache is populated, then resize -> cache released.
+    // ?1049l and ?1047l release unpreserved alt_cells_cache immediately on leave.
     parser.advance(&mut term, b"\x1b[?1049hALT\x1b[?1049l");
+    assert!(term.alt_cells_cache.is_none());
+    parser.advance(&mut term, b"\x1b[?1047hALT\x1b[?1047l");
+    assert!(term.alt_cells_cache.is_none());
+
+    // Enter & leave preserved alt screen (?47h/?47l) so alt_cells_cache is populated, then resize -> released.
+    parser.advance(&mut term, b"\x1b[?47hALT\x1b[?47l");
     assert!(term.alt_cells_cache.is_some());
     term.resize(12, 5);
     assert!(
@@ -2404,8 +2421,8 @@ fn csi_0j_home_fast_path_and_alt_cells_cache_cleanup() {
         "resize must release dead alt_cells_cache capacity"
     );
 
-    // Enter & leave alt screen again, then RIS (`ESC c`) -> cache released.
-    parser.advance(&mut term, b"\x1b[?1049hALT\x1b[?1049l");
+    // Enter & leave preserved alt screen again, then RIS (`ESC c`) -> cache released.
+    parser.advance(&mut term, b"\x1b[?47hALT\x1b[?47l");
     assert!(term.alt_cells_cache.is_some());
     parser.advance(&mut term, b"\x1bc");
     assert!(
@@ -3497,4 +3514,156 @@ fn cell_has_grapheme_flag_invariants() {
             .is_some_and(|s| s.entries.is_empty()),
         "CSI 2 J on alt-screen must clear all grapheme entries"
     );
+}
+
+#[test]
+fn mid_chunk_grid_op_budget_exhaustion_never_strands_alt_screen() {
+    let mut parser = super::BoundedVteParser::new();
+    for (enter, leave) in [
+        (&b"\x1b[?1049h"[..], &b"\x1b[?1049l"[..]),
+        (&b"\x1b[?1047h"[..], &b"\x1b[?1047l"[..]),
+        (&b"\x1b[?47h"[..], &b"\x1b[?47l"[..]),
+    ] {
+        let mut big = Terminal::new(MAX_COLS, MAX_ROWS);
+        parser.advance(&mut big, b"PRIMARY_CONTENT");
+        parser.advance(&mut big, enter);
+        assert!(big.is_alt_screen());
+
+        // Exhaust grid_op_budget to 0 mid-chunk inside alt-screen, then immediately send leave.
+        let mut chunk = b"\x1b[2J".repeat(20);
+        chunk.extend_from_slice(leave);
+        parser.advance(&mut big, &chunk);
+
+        assert_eq!(big.grid_op_budget, 0);
+        assert!(
+            !big.is_alt_screen(),
+            "leave sequence {leave:?} must exit alt-screen even when grid_op_budget == 0"
+        );
+        assert_eq!(row_text(big.visible_row(0)), "PRIMARY_CONTENT");
+    }
+}
+
+#[test]
+fn visible_urls_merges_osc8_and_plain_urls_in_screen_order() {
+    let mut term = Terminal::with_config(60, 5, DEFAULT_FG, DEFAULT_BG, 10);
+    let mut parser = super::BoundedVteParser::new();
+    parser.advance(
+        &mut term,
+        b"see https://plain.example/one and \x1b]8;;https://osc8.example/two\x1b\\click\x1b]8;;\x1b\\\r\n\
+          \x1b]8;;https://osc8.example/three\x1b\\https://plain.example/shadowed\x1b]8;;\x1b\\ http://four.example/x",
+    );
+
+    let urls = term.visible_urls(16);
+    assert_eq!(urls.len(), 4);
+    assert_eq!(urls[0].url, "https://plain.example/one");
+    assert_eq!(urls[1].url, "https://osc8.example/two");
+    // OSC 8 takes precedence over overlapping plain URL text.
+    assert_eq!(urls[2].url, "https://osc8.example/three");
+    assert_eq!(urls[3].url, "http://four.example/x");
+}
+
+#[test]
+fn bounded_vte_fuzz_2500_iterations_with_osc_graphemes_search_urls_resize_and_render() {
+    use crate::render::{
+        DamageRect, FrameParams, canvas::Canvas, font::FontRenderer, render_frame_into,
+        topbar::CloseButtonState,
+    };
+
+    let mut term = Terminal::with_config(40, 12, DEFAULT_FG, DEFAULT_BG, 64);
+    term.set_osc52_enabled(true);
+    let mut parser = super::BoundedVteParser::new();
+    let mut font = FontRenderer::with_font(14.0, None).expect("load system font");
+    let mut raw = vec![0u8; 420 * 260 * 4];
+    let mut damage: Vec<DamageRect> = Vec::with_capacity(32);
+
+    let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next_u64 = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    let fragments: &[&[u8]] = &[
+        b"plain ascii text https://example.com/fuzz?x=1&y=2 \r\n",
+        b"\x1b[1;38;2;127;200;255mcolored\x1b[0m ",
+        b"\x1b]7;file://localhost/tmp/wls-fuzz\x07",
+        b"\x1b]8;;https://rust-lang.org/docs\x1b\\docs\x1b]8;;\x1b\\ ",
+        b"\x1b]52;c;aGVsbG8=\x07",
+        "e\u{0301} \u{1F468}\u{200D}\u{1F4BB} \u{1F1FA}\u{1F1F8} \u{26A0}\u{FE0F} 中文 ".as_bytes(),
+        b"\x1b[?1049h\x1b[H\x1b[2JALT_FRAME",
+        b"\x1b[?1049l",
+        b"\x1b[?47h\x1b[2;3HPRESERVED\x1b[?47l",
+        b"\x1b[3J\x1b[2K\x1b[1P\x1b[2@",
+        b"\x1b[2;8r\x1b[2S\x1b[1T\x1b[r",
+        b"\x1bc",
+    ];
+
+    let mut chunk = Vec::with_capacity(256);
+    for iter in 0..2_500usize {
+        term.reset_read_budget();
+        chunk.clear();
+        let choice = (next_u64() as usize) % (fragments.len() + 2);
+        if choice < fragments.len() {
+            chunk.extend_from_slice(fragments[choice]);
+        } else {
+            let len = 8 + ((next_u64() as usize) % 64);
+            for _ in 0..len {
+                let b = (next_u64() & 0xff) as u8;
+                chunk.push(b);
+            }
+        }
+        parser.advance(&mut term, &chunk);
+
+        assert!(term.cursor_x < term.cols);
+        assert!(term.cursor_y < term.rows);
+        for r in 0..term.rows {
+            assert_wide_invariants(term.row_cells(r));
+        }
+
+        if iter % 47 == 0 {
+            let new_cols = 8 + ((next_u64() as usize) % 48);
+            let new_rows = 4 + ((next_u64() as usize) % 16);
+            term.resize(new_cols, new_rows);
+            assert!(term.cursor_x < term.cols);
+            assert!(term.cursor_y < term.rows);
+        }
+        if iter % 83 == 0 {
+            let _ = term.search_text("example", 32);
+            let _ = term.url_at_screen_pos(0, 0);
+            let _ = term.visible_urls(32);
+        }
+        if iter % 125 == 0 {
+            let dirty = term.take_dirty_state();
+            let mut canvas = Canvas::new(&mut raw, 420, 260);
+            render_frame_into(
+                &mut canvas,
+                &mut font,
+                FrameParams {
+                    term: &term,
+                    topbar_label: "fuzz",
+                    topbar_cwd: Some("/tmp"),
+                    has_active_command: false,
+                    show_topbar: (iter & 1) == 0,
+                    theme_accent: None,
+                    theme_muted: None,
+                    theme_border: None,
+                    bell_active: false,
+                    close_button: CloseButtonState::Normal,
+                    focused: true,
+                    scale_120: 120,
+                    padding_logical: 6,
+                    dirty,
+                    dirty_topbar: true,
+                    hovered_url: None,
+                    search_banner: None,
+                    search_matches: &[],
+                    search_active: None,
+                    url_hints: &[],
+                    preedit: None,
+                },
+                &mut damage,
+            );
+        }
+    }
 }

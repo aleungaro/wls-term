@@ -27,6 +27,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -73,6 +75,22 @@ jobs:
             exit 1
           fi
 
+          DIRECT_CRATES="$(awk '
+            /^\[dependencies\]/ { in_deps=1; next }
+            /^\[/ { in_deps=0 }
+            in_deps && /^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*=/ { count++ }
+            END { print count+0 }
+          ' Cargo.toml)"
+          if [[ "$DIRECT_CRATES" -ne 6 ]]; then
+            echo "Dependency ceiling violated: expected 6 direct crates in Cargo.toml, found ${DIRECT_CRATES}" >&2
+            exit 1
+          fi
+
+          if [[ ! -f extra/config.example ]]; then
+            echo "Packaging invariant violated: missing extra/config.example" >&2
+            exit 1
+          fi
+
           bash -n extra/PKGBUILD
           shellcheck -s bash -e SC2034,SC2154 extra/PKGBUILD
 
@@ -87,6 +105,14 @@ jobs:
 
           echo "CARGO_VERSION=${CARGO_VERSION}" >> "$GITHUB_ENV"
 
+      - name: Run Clippy lints
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Check bench feature build
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --locked --features bench
+
       - name: Run test suite
         env:
           RUSTFLAGS: "-D warnings"
@@ -97,17 +123,28 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: cargo build --release --locked
 
-      - name: Verify release binary version
+      - name: Verify release binary invariants
         shell: bash
         run: |
           set -euo pipefail
           ACTUAL_VERSION="$(./target/release/wls-term --version)"
+          SHORT_VERSION="$(./target/release/wls-term -v)"
           EXPECTED_VERSION="wls-term ${CARGO_VERSION}"
-          if [[ "$ACTUAL_VERSION" != "$EXPECTED_VERSION" ]]; then
-            echo "Binary version mismatch: got '${ACTUAL_VERSION}', expected '${EXPECTED_VERSION}'" >&2
+          if [[ "$ACTUAL_VERSION" != "$EXPECTED_VERSION" || "$SHORT_VERSION" != "$EXPECTED_VERSION" ]]; then
+            echo "Binary version mismatch: --version='${ACTUAL_VERSION}', -v='${SHORT_VERSION}', expected '${EXPECTED_VERSION}'" >&2
             exit 1
           fi
-          echo "Verified: ${ACTUAL_VERSION}"
+
+          ./target/release/wls-term --check-config -c extra/config.example
+
+          NEEDED_COUNT="$(readelf -d target/release/wls-term | grep -c '(NEEDED)')"
+          if [[ "$NEEDED_COUNT" -gt 3 ]]; then
+            echo "Dynamic library ceiling violated: expected <= 3 DT_NEEDED entries, found ${NEEDED_COUNT}" >&2
+            readelf -d target/release/wls-term | grep '(NEEDED)' >&2
+            exit 1
+          fi
+
+          echo "Verified: ${ACTUAL_VERSION} (DT_NEEDED=${NEEDED_COUNT})"
 
   supply-chain:
     runs-on: ubuntu-latest

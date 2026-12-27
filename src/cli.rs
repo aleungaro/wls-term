@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::process;
 
 use crate::config::{
-    AppConfig, DEFAULT_SCROLLBACK_LINES, MAX_SCROLLBACK_LINES, expand_tilde_with_home,
-    load_config_file, parse_scrollback_value,
+    AppConfig, CliOverrides, DEFAULT_SCROLLBACK_LINES, MAX_SCROLLBACK_LINES, TopbarMode,
+    expand_tilde_with_home, load_config_with_source, parse_scrollback_value,
 };
 use crate::term::color::Rgb;
 
@@ -47,18 +47,37 @@ fn sanitize_cli_identity(raw: &str, empty_err: impl FnOnce() -> String) -> Resul
 
 #[derive(Debug, PartialEq)]
 pub enum CliOutcome {
-    Run(AppConfig),
+    Run {
+        config: AppConfig,
+        overrides: CliOverrides,
+        verbose: bool,
+    },
+    CheckConfigOk(String),
+    CheckConfigErr(String),
     ShowHelp(String),
     ShowVersion(String),
 }
 
-/// Parses config file + CLI overrides, exiting cleanly on `-h`/`--help` or `-V`/`--version`.
-pub fn parse_cli_or_exit() -> AppConfig {
+/// Parses config file + CLI overrides, exiting cleanly on `-h`/`--help`, `-v`/`-V`/`--version`,
+/// or `--check-config` (exit `0` on valid config, `1` on invalid config).
+pub fn parse_cli_or_exit() -> (AppConfig, CliOverrides, bool) {
     match parse_os_args(env::args_os().skip(1)) {
-        Ok(CliOutcome::Run(cfg)) => cfg,
+        Ok(CliOutcome::Run {
+            config,
+            overrides,
+            verbose,
+        }) => (config, overrides, verbose),
         Ok(CliOutcome::ShowHelp(text)) | Ok(CliOutcome::ShowVersion(text)) => {
             print!("{text}");
             process::exit(0);
+        }
+        Ok(CliOutcome::CheckConfigOk(msg)) => {
+            println!("{msg}");
+            process::exit(0);
+        }
+        Ok(CliOutcome::CheckConfigErr(err)) => {
+            eprintln!("{PKG_NAME}: {err}");
+            process::exit(1);
         }
         Err(err) => {
             eprintln!("{PKG_NAME}: {err}");
@@ -77,22 +96,24 @@ USAGE:
     {PKG_NAME} [OPTIONS] [-e <CMD> [ARGS...] | -- <CMD> [ARGS...]]
 
 OPTIONS:
-    -c, --config <PATH>               Load config file (default: ~/.config/wls-term/config)
-    -b, --bg, --background <COLOR>    Set terminal background color (default: #181825)
+    -c, --config <PATH>               Load config file (default: $WLS_TERM_CONFIG or ~/.config/wls-term/config[.conf])
+        --check-config                Validate configuration file and exit (0 = ok, 1 = invalid)
+    -b, --bg, --background <COLOR>    Set terminal background color (default: #14171E)
                                       Accepts #RRGGBB, #RGB, or presets:
-                                      default, mocha, black, charcoal, slate, navy,
+                                      default, catppuccin, mocha, black, charcoal, slate, navy,
                                       dracula, nord, gruvbox, solarized-dark,
                                       solarized-light, white
     -s, --scrollback <LINES>          Set maximum scrollback history lines (default: {DEFAULT_SCROLLBACK_LINES}, max: {MAX_SCROLLBACK_LINES})
     -D, --working-directory <DIR>     Set initial working directory (expands leading ~/)
     -t, --title <TITLE>               Set initial window title
         --app-id, --class <ID>        Set Wayland app_id / window class
-        --no-topbar                   Hide the top header bar
+        --no-topbar                   Hide the top header bar (overrides topbar = auto|on)
         --no-osc52                    Disable OSC 52 clipboard write sequences (default: off; overrides config)
+        --verbose                     Enable verbose diagnostic logging (debug level; see WLS_TERM_LOG)
     -e <CMD> [ARGS...]                Execute command instead of the default shell
     -- <CMD> [ARGS...]                Stop option parsing and execute command with remaining args
     -h, --help                        Show application name, version, and this help message
-    -V, --version                     Show application name and version
+    -v, -V, --version                 Show application name and version
 "
     )
 }
@@ -137,16 +158,24 @@ where
 {
     let collected: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
 
-    // Pass 1: Check help/version and extract optional `-c` / `--config` path first,
+    // Pass 1: Check help/version/check-config and extract optional `-c` / `--config` path first,
     // stopping immediately at `-e` or `--` so child command arguments are never inspected.
     let mut explicit_config: Option<PathBuf> = None;
+    let mut check_config = false;
+    let mut verbose = false;
     let mut idx = 0;
     while idx < collected.len() {
         let arg = collected[idx].as_str();
         match arg {
             "-e" | "--" => break,
             "-h" | "--help" => return Ok(CliOutcome::ShowHelp(help_message())),
-            "-V" | "--version" => return Ok(CliOutcome::ShowVersion(version_message())),
+            "-v" | "-V" | "--version" => return Ok(CliOutcome::ShowVersion(version_message())),
+            "--check-config" => {
+                check_config = true;
+            }
+            "--verbose" => {
+                verbose = true;
+            }
             "-c" | "--config" => {
                 idx += 1;
                 let path = collected
@@ -177,32 +206,42 @@ where
         idx += 1;
     }
 
-    // Load defaults + config file (`~/.config/wls-term/config` or `-c <PATH>`).
-    let mut cfg = match explicit_config.as_deref() {
-        Some(path) => load_config_file(Some(path))?,
-        None if load_default_config => load_config_file(None)?,
-        None => AppConfig::default(),
+    // Load defaults + config file (`-c <PATH>`, `$WLS_TERM_CONFIG`, or `~/.config/wls-term/config[.conf]`).
+    let loaded = match explicit_config.as_deref() {
+        Some(path) => load_config_with_source(Some(path)),
+        None if load_default_config => load_config_with_source(None),
+        None => Ok((AppConfig::default(), None)),
+    };
+    let (mut cfg, resolved_source) = match loaded {
+        Ok(pair) => pair,
+        Err(err) if check_config => return Ok(CliOutcome::CheckConfigErr(err)),
+        Err(err) => return Err(err),
     };
     cfg.config_path = explicit_config;
 
-    // Pass 2: Apply CLI flags so command-line options always override the config file.
+    // Pass 2: Apply CLI flags so command-line options always override the config file,
+    // and retain `CliOverrides` so `SIGUSR1` live reloads never clobber CLI flags.
+    let mut overrides = CliOverrides::default();
     let mut iter = collected.iter().map(String::as_str);
     while let Some(arg) = iter.next() {
         match arg {
             "-c" | "--config" => {
                 let _ = iter.next();
             }
+            "--check-config" | "--verbose" => {}
             "-b" | "--bg" | "--background" => {
                 let val = iter
                     .next()
                     .ok_or_else(|| format!("option '{arg}' requires a <COLOR> value"))?;
-                cfg.background = Rgb::parse(val)?;
+                let color = Rgb::parse(val)?;
+                overrides.background = Some(color);
             }
             "-s" | "--scrollback" => {
                 let val = iter
                     .next()
                     .ok_or_else(|| format!("option '{arg}' requires a <LINES> number"))?;
-                cfg.scrollback_lines = parse_scrollback_value(val)?;
+                let lines = parse_scrollback_value(val)?;
+                overrides.scrollback_lines = Some(lines);
             }
             "-D" | "--working-directory" => {
                 let val = iter
@@ -230,10 +269,10 @@ where
                 })?);
             }
             "--no-topbar" => {
-                cfg.topbar = false;
+                overrides.topbar = Some(TopbarMode::Off);
             }
             "--no-osc52" => {
-                cfg.osc52 = false;
+                overrides.osc52 = Some(false);
             }
             "-e" | "--" => {
                 let cmd: Vec<String> = iter.map(str::to_string).collect();
@@ -254,12 +293,12 @@ where
                     .or_else(|| arg.strip_prefix("--bg="))
                     .or_else(|| arg.strip_prefix("-b="))
                 {
-                    cfg.background = Rgb::parse(val)?;
+                    overrides.background = Some(Rgb::parse(val)?);
                 } else if let Some(val) = arg
                     .strip_prefix("--scrollback=")
                     .or_else(|| arg.strip_prefix("-s="))
                 {
-                    cfg.scrollback_lines = parse_scrollback_value(val)?;
+                    overrides.scrollback_lines = Some(parse_scrollback_value(val)?);
                 } else if let Some(val) = arg
                     .strip_prefix("--working-directory=")
                     .or_else(|| arg.strip_prefix("-D="))
@@ -289,7 +328,21 @@ where
         }
     }
 
-    Ok(CliOutcome::Run(cfg))
+    overrides.apply_to(&mut cfg);
+
+    if check_config {
+        let msg = match resolved_source {
+            Some(path) => format!("{PKG_NAME}: config OK ({})", path.display()),
+            None => format!("{PKG_NAME}: config OK (defaults)"),
+        };
+        return Ok(CliOutcome::CheckConfigOk(msg));
+    }
+
+    Ok(CliOutcome::Run {
+        config: cfg,
+        overrides,
+        verbose,
+    })
 }
 
 #[cfg(test)]
@@ -304,6 +357,7 @@ mod tests {
                 CliOutcome::ShowHelp(msg) => {
                     assert!(msg.starts_with(&format!("{PKG_NAME} {PKG_VERSION}\n")));
                     assert!(msg.contains("--config"));
+                    assert!(msg.contains("--check-config"));
                     assert!(msg.contains("--background"));
                     assert!(msg.contains("--scrollback"));
                     assert!(msg.contains("--working-directory"));
@@ -312,6 +366,8 @@ mod tests {
                     assert!(msg.contains("--class"));
                     assert!(msg.contains("--no-topbar"));
                     assert!(msg.contains("--no-osc52"));
+                    assert!(msg.contains("--verbose"));
+                    assert!(msg.contains("-v, -V, --version"));
                     assert!(msg.contains("-e <CMD>"));
                     assert!(msg.contains("-- <CMD>"));
                 }
@@ -322,7 +378,7 @@ mod tests {
 
     #[test]
     fn version_contains_app_name_and_version() {
-        for flag in ["-V", "--version"] {
+        for flag in ["-v", "-V", "--version"] {
             let out = parse_args_with_options([flag], false, None).expect("parse version");
             assert_eq!(out, CliOutcome::ShowVersion(format!("{PKG_NAME} {PKG_VERSION}\n")));
         }
@@ -333,11 +389,18 @@ mod tests {
         let out = parse_args_with_options(["-b", "#112233", "-s", "5000"], false, None)
             .expect("parse flags");
         match out {
-            CliOutcome::Run(cfg) => {
+            CliOutcome::Run {
+                config: cfg,
+                overrides,
+                verbose,
+            } => {
                 let mut expected = AppConfig::default();
                 expected.background = Rgb(0x11, 0x22, 0x33);
                 expected.scrollback_lines = 5000;
                 assert_eq!(cfg, expected);
+                assert_eq!(overrides.background, Some(Rgb(0x11, 0x22, 0x33)));
+                assert_eq!(overrides.scrollback_lines, Some(5000));
+                assert!(!verbose);
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -355,18 +418,26 @@ mod tests {
                 "wls-term-dev",
                 "--no-topbar",
                 "--no-osc52",
+                "--verbose",
             ],
             false,
             Some("/home/alice"),
         )
         .expect("parse new flags");
         match out {
-            CliOutcome::Run(cfg) => {
+            CliOutcome::Run {
+                config: cfg,
+                overrides,
+                verbose,
+            } => {
                 assert_eq!(cfg.working_dir.as_deref(), Some("/home/alice/projects/wls-term"));
                 assert_eq!(cfg.title.as_deref(), Some("Dev Shell"));
                 assert_eq!(cfg.app_id.as_deref(), Some("wls-term-dev"));
-                assert!(!cfg.topbar);
+                assert_eq!(cfg.topbar, TopbarMode::Off);
                 assert!(!cfg.osc52);
+                assert_eq!(overrides.topbar, Some(TopbarMode::Off));
+                assert_eq!(overrides.osc52, Some(false));
+                assert!(verbose);
                 assert_eq!(cfg.command, None);
             }
             other => panic!("unexpected: {other:?}"),
@@ -384,11 +455,11 @@ mod tests {
         )
         .expect("parse equals variants");
         match out_eq {
-            CliOutcome::Run(cfg) => {
+            CliOutcome::Run { config: cfg, .. } => {
                 assert_eq!(cfg.working_dir.as_deref(), Some("/tmp/work"));
                 assert_eq!(cfg.title.as_deref(), Some("Build"));
                 assert_eq!(cfg.app_id.as_deref(), Some("floating-term"));
-                assert!(cfg.topbar);
+                assert_eq!(cfg.topbar, TopbarMode::Auto);
                 assert!(!cfg.osc52);
             }
             other => panic!("unexpected: {other:?}"),
@@ -399,21 +470,23 @@ mod tests {
     fn command_e_and_double_dash_capture_args_verbatim() {
         // `-e ls -la` must pass `["ls", "-la"]` without parsing `-la` as a wls-term flag.
         let out_e = parse_args_with_options(
-            ["--no-topbar", "-e", "ls", "-la", "--help", "-V", "-c", "ignored"],
+            ["--no-topbar", "-e", "ls", "-la", "--help", "-v", "-V", "--check-config", "-c", "ignored"],
             false,
             None,
         )
         .expect("parse -e command");
         match out_e {
-            CliOutcome::Run(cfg) => {
-                assert!(!cfg.topbar);
+            CliOutcome::Run { config: cfg, .. } => {
+                assert_eq!(cfg.topbar, TopbarMode::Off);
                 assert_eq!(
                     cfg.command,
                     Some(vec![
                         "ls".to_string(),
                         "-la".to_string(),
                         "--help".to_string(),
+                        "-v".to_string(),
                         "-V".to_string(),
+                        "--check-config".to_string(),
                         "-c".to_string(),
                         "ignored".to_string(),
                     ])
@@ -429,7 +502,7 @@ mod tests {
         )
         .expect("parse -- command");
         match out_dd {
-            CliOutcome::Run(cfg) => {
+            CliOutcome::Run { config: cfg, .. } => {
                 assert_eq!(cfg.title.as_deref(), Some("Monitor"));
                 assert_eq!(
                     cfg.command,
@@ -447,12 +520,12 @@ mod tests {
 
     #[test]
     fn option_values_resembling_flags_do_not_trigger_help_or_version() {
-        let out = parse_args_with_options(["-t", "--help", "--class", "-V"], false, None)
+        let out = parse_args_with_options(["-t", "--help", "--class", "-v"], false, None)
             .expect("parse flag-like values");
         match out {
-            CliOutcome::Run(cfg) => {
+            CliOutcome::Run { config: cfg, .. } => {
                 assert_eq!(cfg.title.as_deref(), Some("--help"));
-                assert_eq!(cfg.app_id.as_deref(), Some("-V"));
+                assert_eq!(cfg.app_id.as_deref(), Some("-v"));
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -479,15 +552,47 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         match res.expect("parse with explicit config") {
-            CliOutcome::Run(cfg) => {
+            CliOutcome::Run {
+                config: cfg,
+                overrides,
+                ..
+            } => {
                 assert_eq!(cfg.background, Rgb(0x22, 0x33, 0x44));
                 assert_eq!(cfg.scrollback_lines, 1200);
                 assert_eq!(cfg.padding_logical, 14);
-                assert!(!cfg.topbar);
+                assert_eq!(cfg.topbar, TopbarMode::Off);
                 assert!(!cfg.osc52);
+                assert_eq!(overrides.background, Some(Rgb(0x22, 0x33, 0x44)));
+                assert_eq!(overrides.topbar, Some(TopbarMode::Off));
+                assert_eq!(overrides.osc52, Some(false));
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn check_config_reports_valid_and_invalid_configs() {
+        let valid_path = env::temp_dir().join(format!("wls-term-check-ok-{}.conf", process::id()));
+        std::fs::write(&valid_path, "topbar = auto\nosc52 = 0\n").expect("write valid config");
+        let ok = parse_args_with_options(
+            ["--check-config", "-c", &valid_path.to_string_lossy()],
+            false,
+            None,
+        )
+        .expect("parse check-config ok");
+        let _ = std::fs::remove_file(&valid_path);
+        assert!(matches!(ok, CliOutcome::CheckConfigOk(msg) if msg.contains("config OK")));
+
+        let bad_path = env::temp_dir().join(format!("wls-term-check-bad-{}.conf", process::id()));
+        std::fs::write(&bad_path, "unknown_key = 42\n").expect("write invalid config");
+        let bad = parse_args_with_options(
+            ["--check-config", "-c", &bad_path.to_string_lossy()],
+            false,
+            None,
+        )
+        .expect("parse check-config err");
+        let _ = std::fs::remove_file(&bad_path);
+        assert!(matches!(bad, CliOutcome::CheckConfigErr(err) if err.contains("unknown config key")));
     }
 
     #[test]
@@ -526,7 +631,7 @@ mod tests {
         )
         .expect("parse dirty title and app-id");
         match out {
-            CliOutcome::Run(cfg) => {
+            CliOutcome::Run { config: cfg, .. } => {
                 assert_eq!(cfg.title.as_deref(), Some("]0;DevShell"));
                 assert_eq!(cfg.app_id.as_deref(), Some("wls-term"));
             }
@@ -538,7 +643,7 @@ mod tests {
         let out_long = parse_args_with_options([long_title, long_class], false, None)
             .expect("parse overlong title and class");
         match out_long {
-            CliOutcome::Run(cfg) => {
+            CliOutcome::Run { config: cfg, .. } => {
                 assert_eq!(cfg.title.as_deref().map(|s| s.chars().count()), Some(128));
                 assert_eq!(cfg.app_id.as_deref().map(|s| s.chars().count()), Some(128));
             }
@@ -600,7 +705,7 @@ mod tests {
         )
         .expect("parse sanitized identity");
         match out {
-            CliOutcome::Run(cfg) => {
+            CliOutcome::Run { config: cfg, .. } => {
                 assert_eq!(cfg.title.as_deref(), Some("DevShell"));
                 assert_eq!(cfg.app_id.as_deref(), Some("wls-term"));
             }

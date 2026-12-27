@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::ptr;
 use std::time::{Duration, Instant};
 
@@ -442,9 +443,57 @@ impl Pty {
         self.foreground_snapshot(true).1
     }
 
+    /// Returns the raw filesystem working directory of the foreground process (or login shell)
+    /// from `/proc/<pid>/cwd`, suitable for spawning a same-CWD sibling terminal (`Ctrl+Shift+N`).
+    pub fn raw_working_directory(&mut self) -> Option<String> {
+        // SAFETY: `tcgetpgrp` reads the foreground process group ID of our valid PTY master FD.
+        let fg_pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+        let cwd_pid = if fg_pgrp > 0 && fg_pgrp != self.child_pid {
+            match read_session_comm(fg_pgrp, fg_pgrp, self.child_pid) {
+                SessionComm::Found(_) | SessionComm::EmptyInSession => fg_pgrp,
+                SessionComm::NotFound => self.resolve_orphaned_pgrp(fg_pgrp).1,
+            }
+        } else {
+            self.child_pid
+        };
+        read_raw_cwd(cwd_pid).or_else(|| {
+            if cwd_pid != self.child_pid {
+                read_raw_cwd(self.child_pid)
+            } else {
+                None
+            }
+        })
+    }
+
     #[cfg(test)]
     pub fn foreground_command(&mut self) -> Option<String> {
         self.foreground_snapshot(false).0
+    }
+
+    /// Sends `SIGHUP` to the child's process group (`-self.child_pid`) when the child is still
+    /// un-reaped, falling back to `self.child_pid` if the child has not yet formed its own pgrp.
+    pub fn terminate_process_group(&self) {
+        if self.child_pid <= 0 {
+            return;
+        }
+        // SAFETY: `self.child_pid > 0` and `waitpid(WNOHANG)` checks whether our direct child is
+        // still un-reaped before delivering `SIGHUP`, preventing PID-reuse races. Checking
+        // `getpgid(child_pid) == child_pid` ensures we never signal our own process group if the
+        // child hasn't reached `setsid()` yet.
+        unsafe {
+            let mut status: libc::c_int = 0;
+            let waited = libc::waitpid(self.child_pid, &mut status, libc::WNOHANG);
+            if waited == 0 {
+                if libc::getpgid(self.child_pid) == self.child_pid {
+                    if libc::kill(-self.child_pid, libc::SIGHUP) != 0 {
+                        let _ = libc::kill(self.child_pid, libc::SIGHUP);
+                    }
+                } else {
+                    let _ = libc::kill(self.child_pid, libc::SIGHUP);
+                }
+                let _ = libc::waitpid(self.child_pid, &mut status, libc::WNOHANG);
+            }
+        }
     }
 
     fn read_display_cwd(&self, pid: libc::pid_t) -> Option<String> {
@@ -461,32 +510,257 @@ impl Pty {
     }
 }
 
-/// Blocks `SIGUSR1` on the current thread and returns a non-blocking `O_CLOEXEC` Linux
-/// `signalfd` that becomes readable whenever `SIGUSR1` arrives (used for live config reload).
-pub(crate) fn create_sigusr1_fd() -> io::Result<OwnedFd> {
-    // SAFETY: `sigemptyset`, `sigaddset`, `pthread_sigmask`, and `signalfd` operate on a
-    // stack-allocated `sigset_t`; `signalfd` returns a new owned FD on success (>= 0).
+fn read_raw_cwd(pid: libc::pid_t) -> Option<String> {
+    let mut buf = [0u8; 48];
+    let proc_cwd = format_proc_path(&mut buf, pid, b"/cwd")?;
+    let path = fs::read_link(proc_cwd).ok()?;
+    if !path.is_dir() {
+        return None;
+    }
+    let s = path.to_str()?;
+    (!s.is_empty() && !s.bytes().any(|b| b == 0)).then(|| s.to_string())
+}
+
+/// Builds the argument vector for spawning a detached same-CWD sibling `wls-term` instance.
+pub(crate) fn build_sibling_args(
+    exe: &Path,
+    cwd: Option<&str>,
+    config_path: Option<&Path>,
+) -> io::Result<Vec<CString>> {
+    let mut args = Vec::with_capacity(5);
+    args.push(CString::new(exe.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidInput, "exe path contains NUL byte")
+    })?);
+    if let Some(cfg) = config_path {
+        args.push(c"-c".to_owned());
+        args.push(CString::new(cfg.as_os_str().as_bytes()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "config path contains NUL byte")
+        })?);
+    }
+    if let Some(dir) = cwd.filter(|d| !d.is_empty()) {
+        args.push(c"-D".to_owned());
+        args.push(CString::new(dir).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "cwd contains NUL byte")
+        })?);
+    }
+    Ok(args)
+}
+
+fn build_sibling_env() -> Vec<CString> {
+    let mut vars = Vec::new();
+    for (k, v) in env::vars_os() {
+        if k == OsStr::new("XDG_ACTIVATION_TOKEN")
+            || k == OsStr::new("DESKTOP_STARTUP_ID")
+            || k == OsStr::new("WAYLAND_SOCKET")
+        {
+            continue;
+        }
+        let mut buf = Vec::with_capacity(k.len() + 1 + v.len());
+        buf.extend_from_slice(k.as_bytes());
+        buf.push(b'=');
+        buf.extend_from_slice(v.as_bytes());
+        if let Ok(cs) = CString::new(buf) {
+            vars.push(cs);
+        }
+    }
+    vars
+}
+
+/// Spawns a detached sibling `wls-term` process via double-fork so the parent immediately reaps
+/// the intermediate child and never accumulates zombie processes, closing all inherited FDs >= 3
+/// and stripping startup-notification tokens.
+pub(crate) fn spawn_detached_sibling(
+    exe: &Path,
+    cwd: Option<&str>,
+    config_path: Option<&Path>,
+) -> io::Result<()> {
+    let arg_cstrings = build_sibling_args(exe, cwd, config_path)?;
+    let prog_c = arg_cstrings[0].clone();
+    let mut argv: Vec<*const libc::c_char> = Vec::with_capacity(arg_cstrings.len() + 1);
+    for arg in &arg_cstrings {
+        argv.push(arg.as_ptr());
+    }
+    argv.push(ptr::null());
+
+    let env_cstrings = build_sibling_env();
+    let mut envp: Vec<*const libc::c_char> = Vec::with_capacity(env_cstrings.len() + 1);
+    for entry in &env_cstrings {
+        envp.push(entry.as_ptr());
+    }
+    envp.push(ptr::null());
+
+    // SAFETY: Stack `MaybeUninit<libc::rlimit>` initialized by `getrlimit` when rc == 0.
+    let max_fd: libc::c_int = unsafe {
+        let mut rl = MaybeUninit::<libc::rlimit>::uninit();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, rl.as_mut_ptr()) == 0 {
+            let cur = rl.assume_init().rlim_cur;
+            if cur == libc::RLIM_INFINITY {
+                MAX_FALLBACK_CLOSE_FD as libc::c_int
+            } else {
+                cur.min(MAX_FALLBACK_CLOSE_FD) as libc::c_int
+            }
+        } else {
+            DEFAULT_FALLBACK_CLOSE_FD
+        }
+    };
+
+    // SAFETY: `wls-term` is single-threaded; both intermediate child and grandchild execute
+    // strictly async-signal-safe syscalls with pre-allocated `prog_c`/`argv`/`envp`.
+    let mid_pid = unsafe { libc::fork() };
+    if mid_pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if mid_pid == 0 {
+        unsafe {
+            let _ = libc::setsid();
+            let grand_pid = libc::fork();
+            if grand_pid != 0 {
+                libc::_exit(if grand_pid < 0 { 1 } else { 0 });
+            }
+
+            let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
+            if devnull >= 0 {
+                for target in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+                    let _ = libc::dup2(devnull, target);
+                }
+                if devnull > libc::STDERR_FILENO {
+                    libc::close(devnull);
+                }
+            }
+
+            let first_fd: libc::c_uint = 3;
+            let flags: libc::c_uint = 0;
+            if libc::syscall(libc::SYS_close_range, first_fd, libc::c_uint::MAX, flags) != 0 {
+                let mut fd: libc::c_int = 3;
+                while fd < max_fd {
+                    libc::close(fd);
+                    fd += 1;
+                }
+            }
+
+            let mut empty = MaybeUninit::<libc::sigset_t>::uninit();
+            if libc::sigemptyset(empty.as_mut_ptr()) == 0 {
+                let _ = libc::sigprocmask(libc::SIG_SETMASK, empty.as_ptr(), ptr::null_mut());
+            }
+            for sig in [
+                libc::SIGHUP,
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGTERM,
+                libc::SIGUSR1,
+                libc::SIGPIPE,
+            ] {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+
+            libc::execve(prog_c.as_ptr(), argv.as_ptr(), envp.as_ptr());
+            libc::_exit(127);
+        }
+    }
+
+    // Reap intermediate child immediately (it exits right after spawning grandchild).
+    // SAFETY: `mid_pid > 0` is our direct child process created above.
+    unsafe {
+        let mut status: libc::c_int = 0;
+        loop {
+            let rc = libc::waitpid(mid_pid, &mut status, 0);
+            if rc >= 0 || *libc::__errno_location() != libc::EINTR {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Decoded signal events drained from the `signalfd`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SignalEvents {
+    pub reload: bool,
+    pub terminate: bool,
+}
+
+const HANDLED_SIGNALS: [libc::c_int; 3] = [libc::SIGUSR1, libc::SIGTERM, libc::SIGINT];
+
+/// Builds a `sigset_t` containing `SIGUSR1`, `SIGTERM`, and `SIGINT`.
+unsafe fn handled_signal_mask() -> io::Result<libc::sigset_t> {
+    // SAFETY: Caller invokes POSIX `sigemptyset`/`sigaddset` on stack storage.
     unsafe {
         let mut mask: libc::sigset_t = std::mem::zeroed();
-        if libc::sigemptyset(&mut mask) != 0 || libc::sigaddset(&mut mask, libc::SIGUSR1) != 0 {
+        if libc::sigemptyset(&mut mask) != 0 {
             return Err(io::Error::last_os_error());
         }
-        let rc = libc::pthread_sigmask(libc::SIG_BLOCK, &mask, ptr::null_mut());
+        for sig in HANDLED_SIGNALS {
+            if libc::sigaddset(&mut mask, sig) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(mask)
+    }
+}
+
+/// Blocks `SIGUSR1` (live config reload) and `SIGTERM`/`SIGINT` (clean shutdown) on the current
+/// thread and returns a non-blocking `O_CLOEXEC` Linux `signalfd`. Restores the previous signal
+/// mask if `signalfd()` fails so signals are never left silently blocked.
+pub(crate) fn create_signal_fd() -> io::Result<OwnedFd> {
+    // SAFETY: `sigemptyset`, `sigaddset`, `pthread_sigmask`, and `signalfd` operate on
+    // stack-allocated `sigset_t`; `signalfd` returns a new owned FD on success (>= 0).
+    unsafe {
+        let mask = handled_signal_mask()?;
+        let mut old_mask: libc::sigset_t = std::mem::zeroed();
+        let rc = libc::pthread_sigmask(libc::SIG_BLOCK, &mask, &mut old_mask);
         if rc != 0 {
             return Err(io::Error::from_raw_os_error(rc));
         }
         let fd = libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
         if fd < 0 {
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            let _ = libc::pthread_sigmask(libc::SIG_SETMASK, &old_mask, ptr::null_mut());
+            return Err(err);
         }
         Ok(OwnedFd::from_raw_fd(fd))
     }
 }
 
-/// Drains all pending `signalfd_siginfo` records from a non-blocking `signalfd`, returning
-/// `true` if at least one signal was read.
-pub(crate) fn drain_signalfd(fd: BorrowedFd<'_>) -> bool {
-    let mut got_any = false;
+/// Unblocks `SIGUSR1`, `SIGTERM`, and `SIGINT` on the current thread (used if registering
+/// the `signalfd` in the event loop fails).
+pub(crate) fn unblock_handled_signals() {
+    // SAFETY: Stack-allocated `sigset_t` passed to `pthread_sigmask(SIG_UNBLOCK)`.
+    unsafe {
+        if let Ok(mask) = handled_signal_mask() {
+            let _ = libc::pthread_sigmask(libc::SIG_UNBLOCK, &mask, ptr::null_mut());
+        }
+    }
+}
+
+/// Spawns `cmd` after clearing the inherited signal mask and restoring default dispositions for
+/// `SIGUSR1`/`SIGTERM`/`SIGINT` in the child via async-signal-safe `pre_exec`, so children like
+/// `xdg-open` and `fc-match` never inherit `signalfd`'s blocked signal mask.
+pub(crate) fn spawn_command_unblocked_signals(
+    cmd: &mut std::process::Command,
+) -> io::Result<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+
+    // SAFETY: The `pre_exec` closure runs in the forked child before `exec` and invokes ONLY
+    // async-signal-safe POSIX libc functions (`sigemptyset`, `sigprocmask`, `signal`).
+    unsafe {
+        cmd.pre_exec(|| {
+            let mut empty: libc::sigset_t = std::mem::zeroed();
+            if libc::sigemptyset(&mut empty) == 0 {
+                let _ = libc::sigprocmask(libc::SIG_SETMASK, &empty, ptr::null_mut());
+            }
+            for sig in HANDLED_SIGNALS {
+                let _ = libc::signal(sig, libc::SIG_DFL);
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn()
+}
+
+/// Drains all pending `signalfd_siginfo` records from a non-blocking `signalfd`, classifying
+/// reload (`SIGUSR1`) and clean shutdown (`SIGTERM` / `SIGINT`) events.
+pub(crate) fn drain_signalfd(fd: BorrowedFd<'_>) -> SignalEvents {
+    let mut events = SignalEvents::default();
     // SAFETY: `signalfd_siginfo` is a plain C struct read from a valid open `signalfd`.
     unsafe {
         let mut info: libc::signalfd_siginfo = std::mem::zeroed();
@@ -498,13 +772,21 @@ pub(crate) fn drain_signalfd(fd: BorrowedFd<'_>) -> bool {
                 size,
             );
             if n == size as isize {
-                got_any = true;
+                if info.ssi_signo == libc::SIGUSR1 as u32 {
+                    events.reload = true;
+                } else if info.ssi_signo == libc::SIGTERM as u32
+                    || info.ssi_signo == libc::SIGINT as u32
+                {
+                    events.terminate = true;
+                }
+            } else if n < 0 && *libc::__errno_location() == libc::EINTR {
+                continue;
             } else {
                 break;
             }
         }
     }
-    got_any
+    events
 }
 
 /// Enables `O_NONBLOCK` on an open file descriptor while preserving existing status flags.
@@ -769,19 +1051,7 @@ fn find_process_in_pgrp(
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        if self.child_pid <= 0 {
-            return;
-        }
-        // SAFETY: `self.child_pid > 0` and `waitpid` with `WNOHANG` checks whether our direct
-        // child is still un-reaped before delivering `SIGHUP`, preventing PID-reuse races.
-        unsafe {
-            let mut status: libc::c_int = 0;
-            let waited = libc::waitpid(self.child_pid, &mut status, libc::WNOHANG);
-            if waited == 0 {
-                libc::kill(self.child_pid, libc::SIGHUP);
-                let _ = libc::waitpid(self.child_pid, &mut status, libc::WNOHANG);
-            }
-        }
+        self.terminate_process_group();
     }
 }
 
@@ -1074,5 +1344,125 @@ mod tests {
             .read(&mut buf)
             .expect_err("non-blocking read on empty pipe should return WouldBlock");
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn signalfd_receives_sigusr1_and_sigterm_on_calling_thread() {
+        use std::os::fd::AsFd;
+
+        // Run inside an isolated thread so blocking/unblocking signals never affects other test threads.
+        let handle = thread::spawn(|| {
+            let sig_fd = create_signal_fd().expect("create signalfd");
+            // Empty drain returns no events.
+            assert_eq!(drain_signalfd(sig_fd.as_fd()), SignalEvents::default());
+
+            // Deliver SIGUSR1 strictly to this thread where it is blocked.
+            // SAFETY: `pthread_self()` is valid and `SIGUSR1` is blocked by `create_signal_fd()`.
+            assert_eq!(unsafe { libc::pthread_kill(libc::pthread_self(), libc::SIGUSR1) }, 0);
+            let ev1 = drain_signalfd(sig_fd.as_fd());
+            assert!(ev1.reload);
+            assert!(!ev1.terminate);
+
+            // Deliver SIGTERM strictly to this thread where it is blocked.
+            // SAFETY: `pthread_self()` is valid and `SIGTERM` is blocked by `create_signal_fd()`.
+            assert_eq!(unsafe { libc::pthread_kill(libc::pthread_self(), libc::SIGTERM) }, 0);
+            let ev2 = drain_signalfd(sig_fd.as_fd());
+            assert!(!ev2.reload);
+            assert!(ev2.terminate);
+
+            drop(sig_fd);
+            unblock_handled_signals();
+        });
+        handle.join().expect("signalfd test thread panicked");
+    }
+
+    #[test]
+    fn terminate_process_group_closes_child_cleanly() {
+        let (pty, _poll_fd) =
+            Pty::spawn_program("/bin/sh", &["-c", "sleep 30"], 80, 24).expect("spawn sleep");
+        // Give the child a moment to execute setsid() + exec.
+        thread::sleep(Duration::from_millis(40));
+        pty.terminate_process_group();
+        let mut buf = [0u8; 64];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut eof = false;
+        while Instant::now() < deadline {
+            match pty.read(&mut buf) {
+                Ok(None) => {
+                    eof = true;
+                    break;
+                }
+                Ok(Some(_)) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("unexpected read error: {e}"),
+            }
+        }
+        assert!(eof, "child process group should terminate after SIGHUP");
+    }
+
+    #[test]
+    fn build_sibling_args_preserves_config_and_cwd_and_spawn_leaves_no_zombie() {
+        let args = build_sibling_args(
+            Path::new("/usr/bin/wls-term"),
+            Some("/tmp/project"),
+            Some(Path::new("/home/alice/.config/wls-term/custom.conf")),
+        )
+        .expect("build sibling args");
+        let strs: Vec<&str> = args
+            .iter()
+            .map(|c| c.to_str().expect("utf8"))
+            .collect();
+        assert_eq!(
+            strs,
+            vec![
+                "/usr/bin/wls-term",
+                "-c",
+                "/home/alice/.config/wls-term/custom.conf",
+                "-D",
+                "/tmp/project"
+            ]
+        );
+
+        let args_minimal =
+            build_sibling_args(Path::new("/usr/bin/wls-term"), None, None).expect("minimal args");
+        assert_eq!(args_minimal.len(), 1);
+
+        // Spawn a real detached process (`/bin/true`) and verify clean immediate return with no zombie.
+        if Path::new("/bin/true").is_file() {
+            spawn_detached_sibling(Path::new("/bin/true"), None, None)
+                .expect("spawn detached /bin/true");
+        }
+    }
+
+    #[test]
+    fn spawn_command_unblocked_signals_clears_inherited_signalfd_mask() {
+        let sfd = create_signal_fd().expect("create signalfd");
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "grep '^SigBlk:' /proc/self/status"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let child = spawn_command_unblocked_signals(&mut cmd).expect("spawn child");
+        let output = child.wait_with_output().expect("wait child");
+        drop(sfd);
+        unblock_handled_signals();
+
+        assert!(output.status.success());
+        let line = String::from_utf8_lossy(&output.stdout);
+        let hex = line
+            .split_whitespace()
+            .nth(1)
+            .expect("SigBlk hex field present");
+        let mask = u64::from_str_radix(hex, 16).expect("parse SigBlk hex");
+        for sig in HANDLED_SIGNALS {
+            let bit = 1u64 << ((sig - 1) as u32);
+            assert_eq!(
+                mask & bit,
+                0,
+                "signal {sig} must not remain blocked in spawned child (SigBlk={hex})"
+            );
+        }
     }
 }

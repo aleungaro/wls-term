@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use crate::clipboard::{GridPoint, MAX_PASTE_BYTES, Selection, word_bounds_at};
-use crate::url::{DetectedUrl, detect_url_in_line, validate_http_url};
+use crate::url::{DetectedUrl, detect_all_urls_in_line, detect_url_in_line, validate_http_url};
 
 use super::{
     CELL_HAS_GRAPHEME, CELL_STRIKETHROUGH, CELL_UNDERCURL, CELL_UNDERLINE, CELL_WIDE_SPACER,
@@ -317,6 +317,151 @@ impl Terminal {
             }
         }
         Some(detected)
+    }
+
+    /// Scans all currently visible screen rows for explicit `OSC 8` hyperlinks and plain-text
+    /// `http(s)://` URLs (for the `Ctrl+Shift+O` keyboard URL hint picker), ordered top-to-bottom,
+    /// left-to-right, and deduplicated so `OSC 8` spans take precedence over overlapping text.
+    pub fn visible_urls(&self, max_hints: usize) -> Vec<DetectedUrl> {
+        if self.rows == 0 || self.cols == 0 || max_hints == 0 {
+            return Vec::new();
+        }
+        let top_abs = self.screen_to_abs_row(0);
+        let bot_abs = top_abs.saturating_add(self.rows.saturating_sub(1));
+        let total_rows = self.scrollback.len() + self.rows;
+        let mut results: Vec<DetectedUrl> = Vec::new();
+
+        // 1) Collect explicit OSC 8 spans overlapping [top_abs..=bot_abs], coalescing wrapped spans.
+        if let Some(store) = self.hyperlink_store.as_deref() {
+            if !store.spans.is_empty() {
+                let top_mono = self.abs_to_mono_row(top_abs);
+                let bot_mono = self.abs_to_mono_row(bot_abs);
+                let mut idx = store.spans.partition_point(|s| s.mono_row < top_mono);
+                while idx < store.spans.len() && results.len() < max_hints {
+                    let cur = store.spans[idx];
+                    if cur.mono_row > bot_mono {
+                        break;
+                    }
+                    let mut first_idx = idx;
+                    let mut steps = 0usize;
+                    while first_idx > 0 && steps < MAX_URL_WRAP_ROWS {
+                        let prev = store.spans[first_idx - 1];
+                        let next_cur = store.spans[first_idx];
+                        if self.spans_wrap_contiguous(prev, next_cur) {
+                            first_idx -= 1;
+                            if prev.mono_row < next_cur.mono_row {
+                                steps += 1;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    let mut last_idx = idx;
+                    let mut steps = 0usize;
+                    while last_idx + 1 < store.spans.len() && steps < MAX_URL_WRAP_ROWS {
+                        let c = store.spans[last_idx];
+                        let n = store.spans[last_idx + 1];
+                        if self.spans_wrap_contiguous(c, n) {
+                            last_idx += 1;
+                            if n.mono_row > c.mono_row {
+                                steps += 1;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(url) = store.url_for_id(cur.id) {
+                        let first = store.spans[first_idx];
+                        let last = store.spans[last_idx];
+                        if let (Some(start_abs), Some(end_abs)) = (
+                            self.mono_to_abs_row(first.mono_row),
+                            self.mono_to_abs_row(last.mono_row),
+                        ) {
+                            results.push(DetectedUrl {
+                                url: url.as_ref().to_owned(),
+                                start: GridPoint {
+                                    abs_row: start_abs,
+                                    col: first.start_col as usize,
+                                },
+                                end: GridPoint {
+                                    abs_row: end_abs,
+                                    col: last.end_col as usize,
+                                },
+                            });
+                        }
+                    }
+                    idx = last_idx + 1;
+                }
+            }
+        }
+
+        // 2) Scan logical lines overlapping visible rows for plain-text http(s):// URLs.
+        let mut line_chars: Vec<(char, GridPoint)> = Vec::new();
+        let mut line_urls: Vec<DetectedUrl> = Vec::new();
+        let mut r = top_abs;
+        while r <= bot_abs && r < total_rows && results.len() < max_hints {
+            let mut first_row = r;
+            let mut up_steps = 0usize;
+            while first_row > 0 && up_steps < MAX_URL_WRAP_ROWS {
+                if self.abs_row_is_wrapped(first_row - 1) {
+                    first_row -= 1;
+                    up_steps += 1;
+                } else {
+                    break;
+                }
+            }
+            let mut last_row = r;
+            let mut down_steps = 0usize;
+            while last_row + 1 < total_rows && down_steps < MAX_URL_WRAP_ROWS {
+                if self.abs_row_is_wrapped(last_row) {
+                    last_row += 1;
+                    down_steps += 1;
+                } else {
+                    break;
+                }
+            }
+
+            line_chars.clear();
+            for row_idx in first_row..=last_row {
+                let Some(cells) = self.abs_row_cells(row_idx) else {
+                    break;
+                };
+                for (c, cell) in cells.iter().enumerate() {
+                    if cell.is_wide_spacer() {
+                        continue;
+                    }
+                    line_chars.push((cell.ch, GridPoint { abs_row: row_idx, col: c }));
+                }
+            }
+
+            line_urls.clear();
+            detect_all_urls_in_line(&line_chars, &mut line_urls, max_hints);
+            for mut found in line_urls.drain(..) {
+                if found.end.abs_row < top_abs || found.start.abs_row > bot_abs {
+                    continue;
+                }
+                if let Some(end_cells) = self.abs_row_cells(found.end.abs_row) {
+                    if found.end.col + 1 < end_cells.len() && end_cells[found.end.col].is_wide() {
+                        found.end.col += 1;
+                    }
+                }
+                let overlaps = results
+                    .iter()
+                    .any(|existing| !(found.end < existing.start || found.start > existing.end));
+                if !overlaps {
+                    results.push(found);
+                    if results.len() >= max_hints {
+                        break;
+                    }
+                }
+            }
+
+            r = last_row.saturating_add(1);
+        }
+
+        results.sort_by_key(|u| (u.start.abs_row, u.start.col));
+        results.truncate(max_hints);
+        results
     }
 
     /// Extracts currently selected text across scrollback + live rows, bounded by `MAX_PASTE_BYTES`.

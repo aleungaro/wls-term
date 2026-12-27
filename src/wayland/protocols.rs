@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use smithay_client_toolkit::{
     dispatch2::Dispatch2,
     shell::WaylandSurface,
@@ -26,7 +28,7 @@ use smithay_client_toolkit::{
 
 use crate::render::PreeditState;
 
-use super::App;
+use super::{App, flush_wayland_with_flag};
 
 /// Maximum UTF-8 byte length accepted for an IME preedit string.
 const MAX_PREEDIT_BYTES: usize = 1024;
@@ -349,7 +351,12 @@ impl TextInputState {
         self.buffer.active_preedit.as_ref()
     }
 
-    pub fn on_enter(&mut self, conn: &Connection, cursor_rect: (i32, i32, i32, i32)) {
+    pub fn on_enter(
+        &mut self,
+        conn: &Connection,
+        flush_needed: &Cell<bool>,
+        cursor_rect: (i32, i32, i32, i32),
+    ) {
         self.entered = true;
         self.last_cursor_rect = None;
         if let Some(ref ti) = self.text_input {
@@ -361,11 +368,11 @@ impl TextInputState {
             self.enable_serial = self.commit_serial;
             self.enabled = true;
             self.last_cursor_rect = Some(cursor_rect);
-            let _ = conn.flush();
+            let _ = flush_wayland_with_flag(conn, flush_needed);
         }
     }
 
-    pub fn on_leave(&mut self, conn: &Connection) -> bool {
+    pub fn on_leave(&mut self, conn: &Connection, flush_needed: &Cell<bool>) -> bool {
         self.entered = false;
         self.last_cursor_rect = None;
         if let Some(ref ti) = self.text_input {
@@ -374,13 +381,18 @@ impl TextInputState {
                 ti.commit();
                 self.commit_serial = self.commit_serial.wrapping_add(1);
                 self.enabled = false;
-                let _ = conn.flush();
+                let _ = flush_wayland_with_flag(conn, flush_needed);
             }
         }
         self.buffer.reset()
     }
 
-    pub fn update_cursor_rectangle(&mut self, conn: &Connection, rect: (i32, i32, i32, i32)) {
+    pub fn update_cursor_rectangle(
+        &mut self,
+        conn: &Connection,
+        flush_needed: &Cell<bool>,
+        rect: (i32, i32, i32, i32),
+    ) {
         if !self.entered || !self.enabled || self.last_cursor_rect == Some(rect) {
             return;
         }
@@ -389,7 +401,7 @@ impl TextInputState {
             ti.commit();
             self.commit_serial = self.commit_serial.wrapping_add(1);
             self.last_cursor_rect = Some(rect);
-            let _ = conn.flush();
+            let _ = flush_wayland_with_flag(conn, flush_needed);
         }
     }
 }
@@ -427,11 +439,17 @@ impl Dispatch2<ZwpTextInputV3, App> for TextInputData {
             zwp_text_input_v3::Event::Enter { surface } => {
                 if state.window.wl_surface() == &surface {
                     let rect = state.ime_cursor_rectangle();
-                    state.text_input.on_enter(conn, rect);
+                    state
+                        .text_input
+                        .on_enter(conn, &state.wayland_flush_needed, rect);
                 }
             }
             zwp_text_input_v3::Event::Leave { surface } => {
-                if state.window.wl_surface() == &surface && state.text_input.on_leave(conn) {
+                if state.window.wl_surface() == &surface
+                    && state
+                        .text_input
+                        .on_leave(conn, &state.wayland_flush_needed)
+                {
                     state.mark_cursor_row_dirty_for_ime();
                 }
             }
@@ -467,7 +485,9 @@ impl Dispatch2<ZwpTextInputV3, App> for TextInputData {
                     state.on_ime_commit_text(&committed);
                 }
                 let rect = state.ime_cursor_rectangle();
-                state.text_input.update_cursor_rectangle(conn, rect);
+                state
+                    .text_input
+                    .update_cursor_rectangle(conn, &state.wayland_flush_needed, rect);
             }
             _ => {}
         }

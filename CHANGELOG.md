@@ -2,6 +2,22 @@
 
 Notable highlights for each release of **wls-term** (formerly `niri-term`).
 
+## v1.18.0 (2026-12-27)
+- **Suite Harmony, Smart SSD Topbar & Shared Theme (`theme = <path>`):**
+  - Aligned default dark palette (`#14171E` bg / `#DCE3F0` fg / `#7FC8FF` accent), unified case-insensitive boolean parsing (`true|false|on|off|yes|no|1|0`), `-v`/`-V`/`--version`, `--check-config`, `$WLS_TERM_CONFIG`, and `~/.config/wls-term/config[.conf]` fallback across the `wls` suite.
+  - Bound `zxdg_decoration_manager_v1` and added `topbar = auto` (default), automatically hiding the CSD header bar under SSD compositors (`wls-wm`) and showing it under CSD/floating compositors; when hidden, `Ctrl+Shift+F` and `Ctrl+Shift+O` render a compact bottom overlay strip on the canvas.
+  - Added `theme = <path>` include (depth = 1, `~/` expansion, flat `bg`/`fg`/`accent`/`muted`/`border` `#RRGGBB`/`#RRGGBBAA` tokens, post-`theme` key overrides, strict 8-hex-digit validation preserving presets like `charcoal`, and atomic `SIGUSR1` reload).
+- **Daily-Driver UX & Idle Memory Reclamation:**
+  - Added `Ctrl+Shift+N` detached same-CWD sibling window spawning (`OSC 7` → `/proc/<fg_pid>/cwd` → shell CWD fallback, double-fork zero-zombie, `SYS_close_range`, preserves `--config`).
+  - Added `Ctrl+Shift+O` keyboard URL hint picker over visible `OSC 8` + plain-text `http(s)://` URLs with strictly prefix-free 1–2 char badges, top-edge wrapped URL clamping, `Shift` to copy, PTY-mutation invalidation, and `0` idle overhead.
+  - Added idle memory reclamation: one-shot SHM `retired_buffers` cleanup timer (`0.0` idle wakeups/sec once drained), `FontRenderer::recompute_metrics()` shrinking `raster_scratch` above `64 KiB`, and immediate unpreserved `alt_cells_cache` drop on `?1049l`/`?1047l`.
+  - Upgraded `--features bench` (`src/bench.rs`) to all 15+ `BENCHMARKS.md` KPIs (`min`/`median`/`p95` + `--bench-json`) with non-UTF-8-safe `detect_bench_mode()` delimiter parsing.
+- **Security, Signal, Wayland & Font Hardening:**
+  - Retained `CliOverrides` across atomic `SIGUSR1` reloads (validating `FontRenderer::with_font()` before mutating state so `--no-osc52` and CLI flags are never clobbered); added clean `SIGTERM`/`SIGINT` `signalfd` shutdown signaling `-child_pid` (`SIGHUP`) and async-signal-safe `pre_exec` signal unblocking for `xdg-open`/`fc-match` children.
+  - Added zero-dependency `WLS_TERM_LOG` (`--verbose`) with zero-alloc level parsing and bounded `512`-char control/ESC/CRLF/Bidi log sanitization.
+  - Validated `WLS_TERM_FONT` and `fc-match` results via `Face::parse()` (preventing bitmap/corrupt font aborts), raised `Owned` CJK fallback cap to `24 MiB`, hardened multi-seat Wayland keyboard/pointer/clipboard failover & stale-event filtering, and guarded dup-fd `Interest::WRITE` flush retries against `readiness.error` and redundant wakeups.
+  - Shipped `extra/config.example` (installed to `/usr/share/wls-term/config.example`), updated manpage/README/CI/Release workflows, and expanded test coverage to 250 unit tests including a 2,500-iteration `BoundedVteParser` fuzz test and mid-chunk `grid_op_budget == 0` alt-screen exit regression test.
+
 ## v1.17.2 (2026-12-27)
 - **Zero-Overhead Grapheme Flag Optimization (`CELL_HAS_GRAPHEME`):**
   - Claimed unused bit 12 (`CELL_HAS_GRAPHEME: u16 = 1 << 12`, `0 B` added to `Cell` or `Terminal`) and folded grapheme overwrite cleanup into the existing wide-cell bitmask check in `print_ascii_fast`, `record_hyperlink_ascii_fast`, `print_with_width`, `clear_wide_overlap_at_cold`, `widen_last_grapheme`, `narrow_last_grapheme`, and `selected_text`, eliminating 100% of spurious `BTreeMap::remove` lookups on non-grapheme cells.

@@ -1,0 +1,77 @@
+# wls-term configuration example
+#
+# Install to:
+#   ~/.config/wls-term/config       (checked first)
+#   ~/.config/wls-term/config.conf  (fallback if `config` does not exist)
+#
+# Or set $WLS_TERM_CONFIG=/path/to/config (or pass `-c /path/to/config`).
+# Validate syntax without launching a window:
+#   wls-term --check-config
+#
+# Live-reload running instances without restarting your shell:
+#   pkill -USR1 wls-term
+# Note: CLI flags (--no-osc52, --no-topbar, --bg, --scrollback, etc.)
+# always take precedence and are preserved across SIGUSR1 reloads.
+# Note: Only full-line `#` comments are supported (hex colors start with `#`).
+
+# Optional shared Wayland Simple theme include (depth = 1, expands leading ~/).
+# Reads flat bg, fg, accent, muted, and border tokens (#RRGGBB).
+# Any explicit color keys declared AFTER `theme = ...` override the theme file,
+# and `pkill -USR1 wls-term` reloads the theme live while preserving CLI flags.
+# theme = ~/.config/wls/theme.conf
+
+# Default unified Wayland Simple dark palette (accent: #7FC8FF)
+# Named presets: default, catppuccin, mocha, black, charcoal, slate, navy,
+#                dracula, nord, gruvbox, solarized-dark, solarized-light, white
+background = #14171E
+foreground = #DCE3F0
+
+# Optional 16-color ANSI palette overrides (color0..color7 normal, color8..color15 bright)
+# color0 = #45475a
+# color1 = #f38ba8
+# color2 = #a6e3a1
+# color3 = #f9e2af
+# color4 = #89b4fa
+# color5 = #f5c2e7
+# color6 = #94e2d5
+# color7 = #bac2de
+# color8 = #585b70
+# color9 = #ffa4be
+# color10 = #c0f2bb
+# color11 = #fff0ca
+# color12 = #a8caff
+# color13 = #ffd9f5
+# color14 = #b2f2e7
+# color15 = #cdd6f4
+
+# Cursor appearance
+# cursor_color auto-adapts to light/dark background when unset
+# cursor_color = #DCE3F0
+# cursor_style: block | beam | underline
+cursor_style = block
+
+# Built-in header bar:
+#   auto -> hide CSD topbar when compositor negotiates server-side decorations
+#           (zxdg_decoration_manager_v1 ServerSide, e.g. wls-wm); show under CSD
+#   on   -> always show built-in topbar (also accepts: true, yes, 1)
+#   off  -> always hide built-in topbar (also accepts: false, no, 0)
+# When hidden, Ctrl+Shift+F renders a compact bottom search overlay strip.
+topbar = auto
+
+# Write-only OSC 52 clipboard integration (disabled by default for safety).
+# Accepts: off | write-only | on | true | false | yes | no | 1 | 0
+# Clipboard read queries (`OSC 52 ; c ; ?`) are always ignored.
+osc52 = off
+
+# Font and layout
+# Override primary font via config or $WLS_TERM_FONT=/path/to/font.ttf
+# font = ~/.local/share/fonts/JetBrainsMonoNerdFontMono-Regular.ttf
+# font_size: 9.0..=42.0 logical px
+font_size = 15.0
+# scrollback: 0..=100000 lines
+scrollback = 3000
+# padding: 0..=64 logical px
+padding = 8
+
+# Diagnostics:
+#   WLS_TERM_LOG=error|warn|info|debug  (or pass --verbose for debug logging)

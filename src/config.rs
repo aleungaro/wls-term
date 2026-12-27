@@ -35,15 +35,107 @@ impl CursorStyle {
     }
 }
 
+/// Top bar visibility mode configured via `topbar`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TopbarMode {
+    /// Hide the CSD topbar when the compositor negotiates server-side decorations (`Mode::ServerSide`),
+    /// and show it under client-side / floating compositors.
+    #[default]
+    Auto,
+    /// Always show the built-in top bar.
+    On,
+    /// Always hide the built-in top bar.
+    Off,
+}
+
+impl TopbarMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        parse_bool_value("topbar", raw).map(|on| if on { Self::On } else { Self::Off }).map_err(|_| {
+            format!(
+                "invalid topbar value '{raw}' (expected 'auto', 'on', 'off', 'true', 'false', 'yes', 'no', '1', or '0')"
+            )
+        })
+    }
+
+    /// Resolves whether the CSD top bar should be rendered given compositor decoration mode.
+    #[inline]
+    pub const fn is_shown(self, server_side_decorations: bool) -> bool {
+        match self {
+            Self::Auto => !server_side_decorations,
+            Self::On => true,
+            Self::Off => false,
+        }
+    }
+}
+
+/// CLI flag overrides retained across `SIGUSR1` live config reloads so flags such as
+/// `--no-osc52` or `--no-topbar` are never clobbered by reloading the config file.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CliOverrides {
+    pub osc52: Option<bool>,
+    pub topbar: Option<TopbarMode>,
+    pub background: Option<Rgb>,
+    pub foreground: Option<Rgb>,
+    pub scrollback_lines: Option<usize>,
+    pub font_path: Option<String>,
+    pub font_size: Option<f32>,
+    pub padding_logical: Option<usize>,
+    pub cursor_style: Option<CursorStyle>,
+    pub cursor_color: Option<Rgb>,
+}
+
+impl CliOverrides {
+    /// Re-applies all CLI-specified overrides onto a freshly loaded `AppConfig`.
+    pub fn apply_to(&self, cfg: &mut AppConfig) {
+        if let Some(osc52) = self.osc52 {
+            cfg.osc52 = osc52;
+        }
+        if let Some(topbar) = self.topbar {
+            cfg.topbar = topbar;
+        }
+        if let Some(bg) = self.background {
+            cfg.background = bg;
+        }
+        if let Some(fg) = self.foreground {
+            cfg.foreground = fg;
+        }
+        if let Some(scrollback) = self.scrollback_lines {
+            cfg.scrollback_lines = scrollback;
+        }
+        if let Some(ref font_path) = self.font_path {
+            cfg.font_path = Some(font_path.clone());
+        }
+        if let Some(font_size) = self.font_size {
+            cfg.font_size = font_size;
+        }
+        if let Some(padding) = self.padding_logical {
+            cfg.padding_logical = padding;
+        }
+        if let Some(cursor_style) = self.cursor_style {
+            cfg.cursor_style = cursor_style;
+        }
+        if let Some(cursor_color) = self.cursor_color {
+            cfg.cursor_color = Some(cursor_color);
+        }
+    }
+}
+
 /// Effective runtime configuration merged from defaults, config file, and CLI flags.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppConfig {
     pub background: Rgb,
     pub foreground: Rgb,
+    pub theme_accent: Option<Rgb>,
+    pub theme_muted: Option<Rgb>,
+    pub theme_border: Option<Rgb>,
     pub palette: [Rgb; 16],
     pub cursor_color: Option<Rgb>,
     pub cursor_style: CursorStyle,
-    pub topbar: bool,
+    pub topbar: TopbarMode,
     pub osc52: bool,
     pub font_path: Option<String>,
     pub font_size: f32,
@@ -61,10 +153,13 @@ impl Default for AppConfig {
         Self {
             background: DEFAULT_BG,
             foreground: DEFAULT_FG,
+            theme_accent: None,
+            theme_muted: None,
+            theme_border: None,
             palette: std::array::from_fn(|i| ansi_256_to_rgb(i as u8)),
             cursor_color: None,
             cursor_style: CursorStyle::default(),
-            topbar: true,
+            topbar: TopbarMode::default(),
             osc52: false,
             font_path: None,
             font_size: DEFAULT_FONT_PX,
@@ -79,25 +174,26 @@ impl Default for AppConfig {
     }
 }
 
-/// Returns `$XDG_CONFIG_HOME/wls-term/config` (when absolute) or `~/.config/wls-term/config`.
-pub fn default_config_path() -> Option<PathBuf> {
-    let xdg = env::var("XDG_CONFIG_HOME").ok();
-    let home = env::var("HOME").ok();
-    default_config_path_from(xdg.as_deref(), home.as_deref())
-}
-
-fn default_config_path_from(xdg: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
-    if let Some(xdg) = xdg {
+fn default_config_candidates_from(xdg: Option<&str>, home: Option<&str>) -> Option<[PathBuf; 2]> {
+    let base_dir = if let Some(xdg) = xdg {
         let trimmed = xdg.trim();
         if !trimmed.is_empty() && Path::new(trimmed).is_absolute() {
-            return Some(PathBuf::from(trimmed).join("wls-term").join("config"));
+            PathBuf::from(trimmed).join("wls-term")
+        } else {
+            let home = home?;
+            if home.trim().is_empty() {
+                return None;
+            }
+            PathBuf::from(home).join(".config").join("wls-term")
         }
-    }
-    let home = home?;
-    if home.trim().is_empty() {
-        return None;
-    }
-    Some(PathBuf::from(home).join(".config").join("wls-term").join("config"))
+    } else {
+        let home = home?;
+        if home.trim().is_empty() {
+            return None;
+        }
+        PathBuf::from(home).join(".config").join("wls-term")
+    };
+    Some([base_dir.join("config"), base_dir.join("config.conf")])
 }
 
 enum ReadConfigError {
@@ -114,35 +210,78 @@ impl fmt::Display for ReadConfigError {
     }
 }
 
-/// Loads configuration from `explicit_path` (must exist if provided) or the default XDG path (optional).
+/// Loads configuration from `explicit_path` (must exist if provided), `$WLS_TERM_CONFIG`
+/// (must exist if set and non-empty), or the optional XDG default (`config` or `config.conf`).
 pub fn load_config_file(explicit_path: Option<&Path>) -> Result<AppConfig, String> {
-    match explicit_path {
-        Some(path) => {
-            let text = read_bounded_config(path)
-                .map_err(|e| format!("failed to read config '{}': {e}", path.display()))?;
-            parse_config_str(&text)
-                .map_err(|e| format!("in '{}': {e}", path.display()))
-        }
-        None => {
-            let Some(default_path) = default_config_path() else {
-                return Ok(AppConfig::default());
-            };
-            load_optional_config_file(&default_path)
-        }
-    }
+    load_config_with_source(explicit_path).map(|(cfg, _)| cfg)
 }
 
-fn load_optional_config_file(path: &Path) -> Result<AppConfig, String> {
-    let text = match read_bounded_config(path) {
-        Ok(text) => text,
-        Err(ReadConfigError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok(AppConfig::default());
-        }
-        Err(err) => {
-            return Err(format!("failed to read config '{}': {err}", path.display()));
-        }
+/// Loads configuration and also returns the resolved file path if one was read.
+pub fn load_config_with_source(
+    explicit_path: Option<&Path>,
+) -> Result<(AppConfig, Option<PathBuf>), String> {
+    let env_config = env::var("WLS_TERM_CONFIG").ok();
+    let xdg = env::var("XDG_CONFIG_HOME").ok();
+    let home = env::var("HOME").ok();
+    load_config_with_env(
+        explicit_path,
+        env_config.as_deref(),
+        xdg.as_deref(),
+        home.as_deref(),
+    )
+}
+
+fn load_config_with_env(
+    explicit_path: Option<&Path>,
+    env_config: Option<&str>,
+    xdg: Option<&str>,
+    home: Option<&str>,
+) -> Result<(AppConfig, Option<PathBuf>), String> {
+    if let Some(path) = explicit_path {
+        let cfg = load_required_config_file(path, home)?;
+        return Ok((cfg, Some(path.to_path_buf())));
+    }
+    if let Some(env_raw) = env_config.map(str::trim).filter(|s| !s.is_empty()) {
+        let expanded = PathBuf::from(expand_tilde_with_home(env_raw, home));
+        let cfg = load_required_config_file(&expanded, home)?;
+        return Ok((cfg, Some(expanded)));
+    }
+    let Some(candidates) = default_config_candidates_from(xdg, home) else {
+        return Ok((AppConfig::default(), None));
     };
-    parse_config_str(&text).map_err(|e| format!("in '{}': {e}", path.display()))
+    load_optional_config_candidates(&candidates, home)
+}
+
+fn load_required_config_file(path: &Path, home: Option<&str>) -> Result<AppConfig, String> {
+    let text = read_bounded_config(path)
+        .map_err(|e| format!("failed to read config '{}': {e}", path.display()))?;
+    parse_config_str_with_home(&text, home).map_err(|e| format!("in '{}': {e}", path.display()))
+}
+
+fn load_optional_config_candidates(
+    candidates: &[PathBuf],
+    home: Option<&str>,
+) -> Result<(AppConfig, Option<PathBuf>), String> {
+    for path in candidates {
+        match read_bounded_config(path) {
+            Ok(text) => {
+                let cfg = parse_config_str_with_home(&text, home)
+                    .map_err(|e| format!("in '{}': {e}", path.display()))?;
+                return Ok((cfg, Some(path.clone())));
+            }
+            Err(ReadConfigError::Io(err)) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(format!("failed to read config '{}': {err}", path.display()));
+            }
+        }
+    }
+    Ok((AppConfig::default(), None))
+}
+
+#[cfg(test)]
+fn load_optional_config_file(path: &Path) -> Result<AppConfig, String> {
+    let home = env::var("HOME").ok();
+    load_optional_config_candidates(&[path.to_path_buf()], home.as_deref()).map(|(cfg, _)| cfg)
 }
 
 fn read_bounded_config(path: &Path) -> Result<String, ReadConfigError> {
@@ -177,9 +316,93 @@ fn read_bounded_config(path: &Path) -> Result<String, ReadConfigError> {
 }
 
 /// Parses a zero-dependency `key = value` configuration document.
+#[cfg(test)]
 pub fn parse_config_str(input: &str) -> Result<AppConfig, String> {
     let home = env::var("HOME").ok();
     parse_config_str_with_home(input, home.as_deref())
+}
+
+/// Parses a shared suite theme color token (`#RRGGBB`, `#RRGGBBAA` ignoring alpha, `#RGB`, or preset).
+fn parse_theme_rgb(raw: &str) -> Result<Rgb, String> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Rgb::parse(&hex[..6]);
+    }
+    Rgb::parse(trimmed)
+}
+
+/// Applies flat shared suite theme tokens (`bg`, `fg`, `accent`, `muted`, `border`) from
+/// an included `theme = <path>` file (strictly depth = 1; nested `theme` directives are rejected).
+fn apply_theme_file(
+    cfg: &mut AppConfig,
+    raw_path: &str,
+    home: Option<&str>,
+    line_no: usize,
+) -> Result<(), String> {
+    if raw_path.is_empty() {
+        return Err(format!("line {line_no}: 'theme' path cannot be empty"));
+    }
+    let expanded = expand_tilde_with_home(raw_path, home);
+    let path = Path::new(&expanded);
+    let text = read_bounded_config(path)
+        .map_err(|e| format!("line {line_no}: failed to read theme '{}': {e}", path.display()))?;
+    for (idx, raw_line) in text.lines().enumerate() {
+        let theme_line = idx + 1;
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            return Err(format!(
+                "in theme '{}' line {theme_line}: expected 'key = value'",
+                path.display()
+            ));
+        };
+        let key = raw_key.trim();
+        let val = unquote(raw_val.trim());
+        match key {
+            "theme" => {
+                return Err(format!(
+                    "in theme '{}' line {theme_line}: nested 'theme' include is not allowed (max depth 1)",
+                    path.display()
+                ));
+            }
+            "bg" | "background" => {
+                cfg.background = parse_theme_rgb(val)
+                    .map_err(|e| format!("in theme '{}' line {theme_line}: {e}", path.display()))?;
+            }
+            "fg" | "foreground" => {
+                cfg.foreground = parse_theme_rgb(val)
+                    .map_err(|e| format!("in theme '{}' line {theme_line}: {e}", path.display()))?;
+            }
+            "accent" => {
+                cfg.theme_accent = Some(
+                    parse_theme_rgb(val)
+                        .map_err(|e| format!("in theme '{}' line {theme_line}: {e}", path.display()))?,
+                );
+            }
+            "muted" => {
+                cfg.theme_muted = Some(
+                    parse_theme_rgb(val)
+                        .map_err(|e| format!("in theme '{}' line {theme_line}: {e}", path.display()))?,
+                );
+            }
+            "border" => {
+                cfg.theme_border = Some(
+                    parse_theme_rgb(val)
+                        .map_err(|e| format!("in theme '{}' line {theme_line}: {e}", path.display()))?,
+                );
+            }
+            _ => {
+                return Err(format!(
+                    "in theme '{}' line {theme_line}: unknown theme key '{key}'",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse_config_str_with_home(input: &str, home: Option<&str>) -> Result<AppConfig, String> {
@@ -200,6 +423,9 @@ fn parse_config_str_with_home(input: &str, home: Option<&str>) -> Result<AppConf
         let val = unquote(raw_val.trim());
 
         match key {
+            "theme" => {
+                apply_theme_file(&mut cfg, val, home, line_no)?;
+            }
             "background" | "bg" => {
                 cfg.background =
                     Rgb::parse(val).map_err(|e| format!("line {line_no}: {e}"))?;
@@ -245,7 +471,7 @@ fn parse_config_str_with_home(input: &str, home: Option<&str>) -> Result<AppConf
                     CursorStyle::parse(val).map_err(|e| format!("line {line_no}: {e}"))?;
             }
             "topbar" => {
-                cfg.topbar = parse_bool_value("topbar", val)
+                cfg.topbar = TopbarMode::parse(val)
                     .map_err(|e| format!("line {line_no}: {e}"))?;
             }
             "osc52" => {
@@ -278,24 +504,25 @@ fn parse_palette_key(key: &str) -> Option<usize> {
     (idx < 16).then_some(idx)
 }
 
-fn parse_bool_value(key: &str, raw: &str) -> Result<bool, String> {
+pub fn parse_bool_value(key: &str, raw: &str) -> Result<bool, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "on" | "true" => Ok(true),
-        "off" | "false" => Ok(false),
+        "on" | "true" | "yes" | "1" => Ok(true),
+        "off" | "false" | "no" | "0" => Ok(false),
         _ => Err(format!(
-            "invalid {key} value '{raw}' (expected 'on', 'off', 'true', or 'false')"
+            "invalid {key} value '{raw}' (expected 'true', 'false', 'on', 'off', 'yes', 'no', '1', or '0')"
         )),
     }
 }
 
 fn parse_osc52_value(raw: &str) -> Result<bool, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "on" | "write-only" | "true" => Ok(true),
-        "off" | "false" => Ok(false),
-        _ => Err(format!(
-            "invalid osc52 value '{raw}' (expected 'write-only', 'on', 'off', 'true', or 'false')"
-        )),
+    if raw.trim().eq_ignore_ascii_case("write-only") {
+        return Ok(true);
     }
+    parse_bool_value("osc52", raw).map_err(|_| {
+        format!(
+            "invalid osc52 value '{raw}' (expected 'write-only', 'on', 'off', 'true', 'false', 'yes', 'no', '1', or '0')"
+        )
+    })
 }
 
 pub(crate) fn expand_tilde_with_home(path: &str, home: Option<&str>) -> String {
@@ -383,11 +610,11 @@ mod tests {
         assert!(parse_config_str("cursor_color = nope").is_err());
         assert!(parse_config_str("cursor_style = blinking").is_err());
         assert!(parse_config_str("topbar = maybe").is_err());
-        assert!(parse_config_str("topbar = 1").is_err());
+        assert!(parse_config_str("topbar = 2").is_err());
         assert!(parse_config_str("osc52 = read-write").is_err());
         assert!(parse_config_str("osc52 = read").is_err());
         assert!(parse_config_str("osc52 = maybe").is_err());
-        assert!(parse_config_str("osc52 = 1").is_err());
+        assert!(parse_config_str("osc52 = 2").is_err());
     }
 
     #[test]
@@ -395,12 +622,12 @@ mod tests {
         assert!(!AppConfig::default().osc52);
         let empty = parse_config_str("").expect("parse empty config");
         assert!(!empty.osc52);
-        for enabled in ["on", "ON", "write-only", "WRITE-ONLY", "true", "True"] {
+        for enabled in ["on", "ON", "write-only", "WRITE-ONLY", "true", "True", "yes", "YES", "1"] {
             let cfg = parse_config_str(&format!("osc52 = {enabled}"))
                 .unwrap_or_else(|e| panic!("expected '{enabled}' to parse: {e}"));
             assert!(cfg.osc52, "expected '{enabled}' to enable osc52");
         }
-        for disabled in ["off", "OFF", "false", "False"] {
+        for disabled in ["off", "OFF", "false", "False", "no", "NO", "0"] {
             let cfg = parse_config_str(&format!("osc52 = {disabled}"))
                 .unwrap_or_else(|e| panic!("expected '{disabled}' to parse: {e}"));
             assert!(!cfg.osc52, "expected '{disabled}' to disable osc52");
@@ -440,22 +667,43 @@ mod tests {
         assert_eq!(cfg.palette[15], Rgb(0xff, 0xff, 0xff));
         assert_eq!(cfg.cursor_color, Some(Rgb(0xf5, 0xe0, 0xdc)));
         assert_eq!(cfg.cursor_style, CursorStyle::Beam);
-        assert!(!cfg.topbar);
+        assert_eq!(cfg.topbar, TopbarMode::Off);
 
         let underline = parse_config_str("cursor_style = UNDERLINE\ntopbar = true\n")
             .expect("parse uppercase underline and true");
         assert_eq!(underline.cursor_style, CursorStyle::Underline);
-        assert!(underline.topbar);
+        assert_eq!(underline.topbar, TopbarMode::On);
 
         let block_false = parse_config_str("cursor_style = block\ntopbar = false\n")
             .expect("parse block and false");
         assert_eq!(block_false.cursor_style, CursorStyle::Block);
-        assert!(!block_false.topbar);
+        assert_eq!(block_false.topbar, TopbarMode::Off);
 
         let named_cursor = parse_config_str("cursor_color = dracula\ntopbar = ON\n")
             .expect("parse named cursor color and on");
         assert_eq!(named_cursor.cursor_color, Some(Rgb(0x28, 0x2a, 0x36)));
-        assert!(named_cursor.topbar);
+        assert_eq!(named_cursor.topbar, TopbarMode::On);
+
+        for (raw, expected) in [
+            ("auto", TopbarMode::Auto),
+            ("AUTO", TopbarMode::Auto),
+            ("yes", TopbarMode::On),
+            ("1", TopbarMode::On),
+            ("no", TopbarMode::Off),
+            ("0", TopbarMode::Off),
+        ] {
+            let parsed = parse_config_str(&format!("topbar = {raw}"))
+                .unwrap_or_else(|e| panic!("expected topbar={raw} to parse: {e}"));
+            assert_eq!(parsed.topbar, expected);
+        }
+
+        // TopbarMode::is_shown honors SSD negotiation only in Auto mode.
+        assert!(TopbarMode::Auto.is_shown(false));
+        assert!(!TopbarMode::Auto.is_shown(true));
+        assert!(TopbarMode::On.is_shown(false));
+        assert!(TopbarMode::On.is_shown(true));
+        assert!(!TopbarMode::Off.is_shown(false));
+        assert!(!TopbarMode::Off.is_shown(true));
     }
 
     #[test]
@@ -615,18 +863,157 @@ mod tests {
     #[test]
     fn default_config_path_requires_absolute_xdg_config_home() {
         assert_eq!(
-            default_config_path_from(Some("/etc/xdg/custom"), Some("/home/alice")),
-            Some(PathBuf::from("/etc/xdg/custom/wls-term/config"))
+            default_config_candidates_from(Some("/etc/xdg/custom"), Some("/home/alice")),
+            Some([
+                PathBuf::from("/etc/xdg/custom/wls-term/config"),
+                PathBuf::from("/etc/xdg/custom/wls-term/config.conf"),
+            ])
         );
 
         for rel in ["./evil", "relative/dir", "../escape", "   ", ""] {
             assert_eq!(
-                default_config_path_from(Some(rel), Some("/home/alice")),
-                Some(PathBuf::from("/home/alice/.config/wls-term/config")),
+                default_config_candidates_from(Some(rel), Some("/home/alice")),
+                Some([
+                    PathBuf::from("/home/alice/.config/wls-term/config"),
+                    PathBuf::from("/home/alice/.config/wls-term/config.conf"),
+                ]),
                 "expected relative/empty XDG_CONFIG_HOME '{rel}' to fall back to $HOME/.config"
             );
         }
 
-        assert_eq!(default_config_path_from(Some("./evil"), None), None);
+        assert_eq!(default_config_candidates_from(Some("./evil"), None), None);
+    }
+
+    #[test]
+    fn env_config_and_config_conf_fallback_precedence() {
+        let dir = unique_temp_path("xdg-root");
+        let term_dir = dir.0.join("wls-term");
+        std::fs::create_dir_all(&term_dir).expect("create xdg wls-term dir");
+
+        // Fallback to config.conf when config is absent.
+        let conf_file = term_dir.join("config.conf");
+        std::fs::write(&conf_file, "padding = 18\ntopbar = off\n").expect("write config.conf");
+        let (cfg, src) = load_config_with_env(None, None, dir.0.to_str(), None)
+            .expect("load fallback config.conf");
+        assert_eq!(cfg.padding_logical, 18);
+        assert_eq!(cfg.topbar, TopbarMode::Off);
+        assert_eq!(src.as_deref(), Some(conf_file.as_path()));
+
+        // Primary config takes precedence over config.conf when both exist.
+        let primary_file = term_dir.join("config");
+        std::fs::write(&primary_file, "padding = 6\ntopbar = on\n").expect("write config");
+        let (cfg2, src2) =
+            load_config_with_env(None, None, dir.0.to_str(), None).expect("load primary config");
+        assert_eq!(cfg2.padding_logical, 6);
+        assert_eq!(cfg2.topbar, TopbarMode::On);
+        assert_eq!(src2.as_deref(), Some(primary_file.as_path()));
+
+        // WLS_TERM_CONFIG overrides default XDG lookup.
+        let env_file = unique_temp_path("env.conf");
+        std::fs::write(&env_file.0, "padding = 24\n").expect("write env config");
+        let (cfg3, src3) = load_config_with_env(None, env_file.0.to_str(), dir.0.to_str(), None)
+            .expect("load WLS_TERM_CONFIG");
+        assert_eq!(cfg3.padding_logical, 24);
+        assert_eq!(src3.as_deref(), Some(env_file.0.as_path()));
+
+        // Explicit -c overrides WLS_TERM_CONFIG.
+        let (cfg4, src4) = load_config_with_env(
+            Some(&conf_file),
+            env_file.0.to_str(),
+            dir.0.to_str(),
+            None,
+        )
+        .expect("explicit path overrides WLS_TERM_CONFIG");
+        assert_eq!(cfg4.padding_logical, 18);
+        assert_eq!(src4.as_deref(), Some(conf_file.as_path()));
+    }
+
+    #[test]
+    fn cli_overrides_preserve_flags_across_reloads() {
+        let mut cfg = parse_config_str("osc52 = write-only\ntopbar = on\nbackground = #000000\nscrollback = 1000\n")
+            .expect("parse reloaded config");
+        let overrides = CliOverrides {
+            osc52: Some(false),
+            topbar: Some(TopbarMode::Off),
+            background: Some(Rgb(0x11, 0x22, 0x33)),
+            foreground: Some(Rgb(0xEE, 0xEE, 0xEE)),
+            scrollback_lines: Some(5000),
+            font_path: Some("/tmp/cli.ttf".to_string()),
+            font_size: Some(18.0),
+            padding_logical: Some(16),
+            cursor_style: Some(CursorStyle::Beam),
+            cursor_color: Some(Rgb(0xFF, 0x00, 0x00)),
+        };
+        overrides.apply_to(&mut cfg);
+        assert!(!cfg.osc52);
+        assert_eq!(cfg.topbar, TopbarMode::Off);
+        assert_eq!(cfg.background, Rgb(0x11, 0x22, 0x33));
+        assert_eq!(cfg.foreground, Rgb(0xEE, 0xEE, 0xEE));
+        assert_eq!(cfg.scrollback_lines, 5000);
+        assert_eq!(cfg.font_path.as_deref(), Some("/tmp/cli.ttf"));
+        assert_eq!(cfg.font_size, 18.0);
+        assert_eq!(cfg.padding_logical, 16);
+        assert_eq!(cfg.cursor_style, CursorStyle::Beam);
+        assert_eq!(cfg.cursor_color, Some(Rgb(0xFF, 0x00, 0x00)));
+    }
+
+    #[test]
+    fn theme_include_applies_tokens_honors_override_order_and_blocks_nesting() {
+        let dir = unique_temp_path("theme-dir");
+        std::fs::create_dir_all(&dir.0).expect("create temp theme dir");
+        let theme_file = dir.0.join("theme.conf");
+        std::fs::write(
+            &theme_file,
+            "# Shared suite theme\nbg = #F4F6FA\nfg = #1E2430\naccent = #2A6FD9FF\nmuted = #5C677D\nborder = #CBD3E1\n",
+        )
+        .expect("write theme.conf");
+
+        // 1) Theme tokens apply and explicit keys AFTER `theme = ...` override theme values.
+        let cfg_str = format!(
+            "theme = {}\nforeground = #112233\n",
+            theme_file.display()
+        );
+        let mut cfg = parse_config_str_with_home(&cfg_str, None).expect("parse with theme");
+        assert_eq!(cfg.background, Rgb(0xF4, 0xF6, 0xFA));
+        assert_eq!(cfg.foreground, Rgb(0x11, 0x22, 0x33));
+        assert_eq!(cfg.theme_accent, Some(Rgb(0x2A, 0x6F, 0xD9)));
+        assert_eq!(cfg.theme_muted, Some(Rgb(0x5C, 0x67, 0x7D)));
+        assert_eq!(cfg.theme_border, Some(Rgb(0xCB, 0xD3, 0xE1)));
+
+        // 2) CLI overrides still win over included theme tokens (e.g. on SIGUSR1 reload).
+        let overrides = CliOverrides {
+            background: Some(Rgb(0x00, 0x00, 0x00)),
+            osc52: Some(false),
+            ..CliOverrides::default()
+        };
+        overrides.apply_to(&mut cfg);
+        assert_eq!(cfg.background, Rgb(0x00, 0x00, 0x00));
+        assert!(!cfg.osc52);
+
+        // 3) Tilde expansion works for `theme = ~/theme.conf`.
+        let tilde_cfg =
+            parse_config_str_with_home("theme = ~/theme.conf\n", dir.0.to_str())
+                .expect("parse tilde theme");
+        assert_eq!(tilde_cfg.background, Rgb(0xF4, 0xF6, 0xFA));
+        assert_eq!(tilde_cfg.foreground, Rgb(0x1E, 0x24, 0x30));
+
+        // 4) Nested `theme = ...` inside a theme file is rejected (max depth 1).
+        let nested_theme = dir.0.join("nested.conf");
+        std::fs::write(&nested_theme, format!("theme = {}\n", theme_file.display()))
+            .expect("write nested theme");
+        let err = parse_config_str_with_home(
+            &format!("theme = {}\n", nested_theme.display()),
+            None,
+        )
+        .expect_err("nested theme include must fail");
+        assert!(err.contains("max depth 1"), "unexpected error: {err}");
+
+        // 5) Missing theme file returns an error (triggering atomic rollback / check-config exit 1).
+        assert!(parse_config_str_with_home("theme = /nonexistent/wls-theme.conf\n", None).is_err());
+
+        // 6) 8-char preset "charcoal" parses cleanly, while invalid 8-char hex suffixes are rejected.
+        assert_eq!(parse_theme_rgb("charcoal"), Rgb::parse("charcoal"));
+        assert_eq!(parse_theme_rgb("#14171eFF"), Ok(Rgb(0x14, 0x17, 0x1E)));
+        assert!(parse_theme_rgb("#14171eZZ").is_err());
     }
 }

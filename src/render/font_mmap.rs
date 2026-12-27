@@ -66,25 +66,42 @@ fn can_safely_mmap(file: &File, uid: u32, mode: u32) -> bool {
     is_safe_local_fs_type(st.f_type as u64)
 }
 
+/// Result of attempting to open a font file with a bounded owned-heap budget.
+pub enum FontOpenOutcome {
+    /// Successfully mapped zero-copy or loaded into a bounded owned buffer.
+    Loaded(MappedFont),
+    /// Regular font file exists, but requires an owned heap copy larger than `limit_bytes`.
+    SkippedOwnedCap { file_bytes: u64, limit_bytes: usize },
+    /// Path does not exist, is not a regular file, is empty, exceeds `MAX_FONT_BYTES`, or failed I/O.
+    Unavailable,
+}
+
 impl MappedFont {
     pub fn open(path: &str) -> Option<Self> {
-        Self::open_with_owned_limit(path, MAX_FONT_BYTES as usize)
+        match Self::try_open_with_owned_limit(path, MAX_FONT_BYTES as usize) {
+            FontOpenOutcome::Loaded(font) => Some(font),
+            FontOpenOutcome::SkippedOwnedCap { .. } | FontOpenOutcome::Unavailable => None,
+        }
     }
 
     /// Opens a font file, mapping immutable root-owned local system fonts zero-copy and
     /// enforcing `max_owned_bytes` whenever an in-memory heap copy (`FontBacking::Owned`)
     /// is required (e.g., on overlayfs/tmpfs/NFS or user-writable fonts).
-    pub fn open_with_owned_limit(path: &str, max_owned_bytes: usize) -> Option<Self> {
+    pub fn try_open_with_owned_limit(path: &str, max_owned_bytes: usize) -> FontOpenOutcome {
         // Open with `O_NONBLOCK | O_CLOEXEC | O_NOCTTY` before `fstat` so FIFOs or blocking device
         // nodes never hang startup or acquire a controlling TTY before `meta.is_file()` rejects them.
-        let file = OpenOptions::new()
+        let Ok(file) = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY)
             .open(path)
-            .ok()?;
-        let meta = file.metadata().ok()?;
+        else {
+            return FontOpenOutcome::Unavailable;
+        };
+        let Ok(meta) = file.metadata() else {
+            return FontOpenOutcome::Unavailable;
+        };
         if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FONT_BYTES {
-            return None;
+            return FontOpenOutcome::Unavailable;
         }
         let dev = meta.dev();
         let ino = meta.ino();
@@ -97,8 +114,10 @@ impl MappedFont {
             // pinned via `MmapOptions::len` instead of re-statting the FD. Unprivileged processes
             // cannot mutate or truncate this inode, and package upgrades atomically unlink and
             // replace inodes, keeping `0 RssAnon` (~1.5 MiB PSS) on large system Nerd Fonts.
-            let mmap = unsafe { MmapOptions::new().len(meta.len() as usize).map(&file).ok()? };
-            Some(Self {
+            let Ok(mmap) = (unsafe { MmapOptions::new().len(meta.len() as usize).map(&file) }) else {
+                return FontOpenOutcome::Unavailable;
+            };
+            FontOpenOutcome::Loaded(Self {
                 backing: FontBacking::Mmap(mmap),
                 dev,
                 ino,
@@ -106,15 +125,26 @@ impl MappedFont {
         } else {
             let owned_cap = (max_owned_bytes as u64).min(MAX_FONT_BYTES);
             if owned_cap == 0 || meta.len() > owned_cap {
-                return None;
+                return FontOpenOutcome::SkippedOwnedCap {
+                    file_bytes: meta.len(),
+                    limit_bytes: max_owned_bytes,
+                };
             }
             let cap = (meta.len().min(owned_cap) as usize).saturating_add(1);
             let mut buf = Vec::with_capacity(cap);
-            file.take(owned_cap + 1).read_to_end(&mut buf).ok()?;
-            if buf.is_empty() || (buf.len() as u64) > owned_cap {
-                return None;
+            if file.take(owned_cap + 1).read_to_end(&mut buf).is_err() {
+                return FontOpenOutcome::Unavailable;
             }
-            Some(Self {
+            if buf.is_empty() {
+                return FontOpenOutcome::Unavailable;
+            }
+            if (buf.len() as u64) > owned_cap {
+                return FontOpenOutcome::SkippedOwnedCap {
+                    file_bytes: buf.len() as u64,
+                    limit_bytes: max_owned_bytes,
+                };
+            }
+            FontOpenOutcome::Loaded(Self {
                 backing: FontBacking::Owned(buf.into_boxed_slice()),
                 dev,
                 ino,
@@ -196,6 +226,31 @@ mod tests {
     #[test]
     fn rejects_non_regular_files() {
         assert!(MappedFont::open("/dev/null").is_none());
+    }
+
+    #[test]
+    fn reports_skipped_owned_cap_for_user_font_above_budget() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "wls-term-font-cap-test-{}-{nanos}.ttf",
+            std::process::id()
+        ));
+        let payload = vec![b'F'; 128];
+        fs::write(&path, &payload).expect("write temp font");
+
+        let path_str = path.to_str().expect("utf-8 temp path");
+        let outcome = MappedFont::try_open_with_owned_limit(path_str, 64);
+        let _ = fs::remove_file(&path);
+        assert!(matches!(
+            outcome,
+            FontOpenOutcome::SkippedOwnedCap {
+                file_bytes: 128,
+                limit_bytes: 64
+            }
+        ));
     }
 
     #[test]

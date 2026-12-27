@@ -165,6 +165,9 @@ pub struct TopbarParams<'a> {
     pub scroll_offset: usize,
     pub scale_120: u32,
     pub default_bg: Rgb,
+    pub theme_accent: Option<Rgb>,
+    pub theme_muted: Option<Rgb>,
+    pub theme_border: Option<Rgb>,
     pub bell_active: bool,
     pub close_button: CloseButtonState,
 }
@@ -185,38 +188,62 @@ struct TopbarPalette {
 }
 
 impl TopbarPalette {
-    const fn for_theme(default_bg: Rgb, bell_active: bool) -> Self {
+    const fn for_theme(
+        default_bg: Rgb,
+        bell_active: bool,
+        theme_accent: Option<Rgb>,
+        theme_muted: Option<Rgb>,
+        theme_border: Option<Rgb>,
+    ) -> Self {
         let is_light = default_bg.is_light();
         let border = if bell_active {
             bell_accent_color(default_bg)
+        } else if let Some(b) = theme_border {
+            b
         } else if is_light {
             TOPBAR_LIGHT_BORDER
         } else {
             TOPBAR_BORDER
         };
         if is_light {
+            let cwd_text = match theme_muted {
+                Some(m) => m,
+                None => TOPBAR_LIGHT_CWD_TEXT,
+            };
+            let text_active = match theme_accent {
+                Some(a) => a,
+                None => TOPBAR_LIGHT_TEXT_ACTIVE,
+            };
             Self {
                 bg: TOPBAR_LIGHT_BG,
                 border,
                 text_idle: TOPBAR_LIGHT_TEXT_IDLE,
-                text_active: TOPBAR_LIGHT_TEXT_ACTIVE,
-                cwd_text: TOPBAR_LIGHT_CWD_TEXT,
+                text_active,
+                cwd_text,
                 scroll_badge: TOPBAR_LIGHT_SCROLL_BADGE,
-                close_fg_normal: TOPBAR_LIGHT_CWD_TEXT,
+                close_fg_normal: cwd_text,
                 close_bg_hover: TOPBAR_LIGHT_CLOSE_HOVER_BG,
                 close_fg_hover: TOPBAR_LIGHT_CLOSE_HOVER_FG,
                 close_bg_press: TOPBAR_LIGHT_CLOSE_PRESS_BG,
                 close_fg_press: TOPBAR_LIGHT_CLOSE_PRESS_FG,
             }
         } else {
+            let cwd_text = match theme_muted {
+                Some(m) => m,
+                None => TOPBAR_CWD_TEXT,
+            };
+            let text_active = match theme_accent {
+                Some(a) => a,
+                None => TOPBAR_TEXT_ACTIVE,
+            };
             Self {
                 bg: TOPBAR_BG,
                 border,
                 text_idle: TOPBAR_TEXT_IDLE,
-                text_active: TOPBAR_TEXT_ACTIVE,
-                cwd_text: TOPBAR_CWD_TEXT,
+                text_active,
+                cwd_text,
                 scroll_badge: TOPBAR_SCROLL_BADGE,
-                close_fg_normal: TOPBAR_CWD_TEXT,
+                close_fg_normal: cwd_text,
                 close_bg_hover: TOPBAR_CLOSE_HOVER_BG,
                 close_fg_hover: TOPBAR_CLOSE_HOVER_FG,
                 close_bg_press: TOPBAR_CLOSE_PRESS_BG,
@@ -290,7 +317,13 @@ pub fn draw_topbar(
     } else {
         border_px
     };
-    let palette = TopbarPalette::for_theme(params.default_bg, params.bell_active);
+    let palette = TopbarPalette::for_theme(
+        params.default_bg,
+        params.bell_active,
+        params.theme_accent,
+        params.theme_muted,
+        params.theme_border,
+    );
 
     canvas.fill_rect(0, 0, canvas.width, bar_height, palette.bg);
     if bar_height > draw_border_px {
@@ -434,6 +467,82 @@ pub fn draw_topbar(
     }
 
     bar_height
+}
+
+/// Computes the physical pixel height of the compact bottom search overlay strip shown when
+/// `show_topbar == false` and scrollback search (`Ctrl+Shift+F`) is active.
+pub fn search_overlay_height_phys(scale_120: u32) -> usize {
+    topbar_height_phys(true, scale_120)
+}
+
+/// Renders a compact bottom search overlay strip (`"/ <query>  [i/N]"`) directly on the canvas
+/// when the top bar is hidden (`--no-topbar` or `topbar = auto` with SSD), returning `(y, height)`.
+#[cold]
+pub fn draw_search_overlay(
+    canvas: &mut Canvas<'_>,
+    font: &mut FontRenderer,
+    banner: &str,
+    scale_120: u32,
+    default_bg: Rgb,
+    theme_accent: Option<Rgb>,
+) -> (usize, usize) {
+    let scale_120 = scale_120.max(120);
+    let bar_height = search_overlay_height_phys(scale_120).min(canvas.height);
+    if bar_height == 0 || canvas.width == 0 {
+        return (canvas.height, 0);
+    }
+    let y0 = canvas.height.saturating_sub(bar_height);
+    let border_px = (((scale_120 as usize) + 60) / 120).max(1);
+    let palette = TopbarPalette::for_theme(default_bg, false, theme_accent, None, None);
+
+    canvas.fill_rect(0, y0, canvas.width, bar_height, palette.bg);
+    canvas.fill_rect(
+        0,
+        y0,
+        canvas.width,
+        border_px.min(bar_height),
+        palette.text_active,
+    );
+
+    let font_px = TOPBAR_FONT_LOGICAL_PX * (scale_120 as f32 / 120.0);
+    let (char_w, char_h, baseline) = font.metrics_for_px(font_px);
+    if char_w == 0 || canvas.width <= char_w * 2 {
+        return (y0, bar_height);
+    }
+
+    let content_h = bar_height.saturating_sub(border_px);
+    let start_y = y0
+        .saturating_add(border_px)
+        .saturating_add(content_h.saturating_sub(char_h) / 2);
+    let margin = (10 * scale_120 as usize + 60) / 120;
+    let max_chars = canvas.width.saturating_sub(margin.saturating_mul(2)) / char_w;
+    if max_chars == 0 {
+        return (y0, bar_height);
+    }
+
+    let mut batch = font.begin_frame();
+    let style = TextRunStyle {
+        start_y,
+        char_w,
+        baseline,
+        font_px,
+        color: palette.text_active,
+    };
+    let len = banner.chars().count();
+    if len > max_chars {
+        let keep = max_chars.saturating_sub(1);
+        draw_text_iter(
+            canvas,
+            &mut batch,
+            margin,
+            banner.chars().take(keep).chain(std::iter::once('…')),
+            style,
+        );
+    } else {
+        draw_text_iter(canvas, &mut batch, margin, banner.chars(), style);
+    }
+
+    (y0, bar_height)
 }
 
 fn draw_text_iter(
@@ -646,6 +755,9 @@ mod tests {
                 scroll_offset: 12,
                 scale_120: 120,
                 default_bg: DEFAULT_BG,
+                theme_accent: None,
+                theme_muted: None,
+                theme_border: None,
                 bell_active: false,
                 close_button: CloseButtonState::Normal,
             },
@@ -692,6 +804,9 @@ mod tests {
                 scroll_offset: 0,
                 scale_120: 150, // 1.25x -> 35px
                 default_bg: light_bg,
+                theme_accent: None,
+                theme_muted: None,
+                theme_border: None,
                 bell_active: true,
                 close_button: CloseButtonState::Normal,
             },
@@ -786,6 +901,9 @@ mod tests {
                     scroll_offset: 42,
                     scale_120: 120,
                     default_bg: DEFAULT_BG,
+                    theme_accent: None,
+                    theme_muted: None,
+                    theme_border: None,
                     bell_active: false,
                     close_button: state,
                 },
@@ -849,6 +967,9 @@ mod tests {
                     scroll_offset: 0,
                     scale_120: 120,
                     default_bg: light_bg,
+                    theme_accent: None,
+                    theme_muted: None,
+                    theme_border: None,
                     bell_active: false,
                     close_button: state,
                 },

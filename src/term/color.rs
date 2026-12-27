@@ -1,30 +1,32 @@
 use vte::Params;
 
-/// Default terminal foreground text color.
-pub const DEFAULT_FG: Rgb = Rgb(0xcd, 0xd6, 0xf4);
-/// Default terminal background surface color.
-pub const DEFAULT_BG: Rgb = Rgb(0x18, 0x18, 0x25);
+/// Default terminal foreground text color (`#DCE3F0`).
+pub const DEFAULT_FG: Rgb = Rgb(0xDC, 0xE3, 0xF0);
+/// Default terminal background surface color (`#14171E`).
+pub const DEFAULT_BG: Rgb = Rgb(0x14, 0x17, 0x1E);
+/// Unified Wayland Simple suite accent color (`#7FC8FF`).
+pub const ACCENT_COLOR: Rgb = Rgb(0x7F, 0xC8, 0xFF);
 /// Terminal block/hollow cursor color on dark backgrounds.
-pub const CURSOR_COLOR: Rgb = Rgb(0xf5, 0xe0, 0xdc);
+pub const CURSOR_COLOR: Rgb = Rgb(0xDC, 0xE3, 0xF0);
 /// Terminal block/hollow cursor color on light backgrounds.
-pub const CURSOR_COLOR_DARK: Rgb = Rgb(0x31, 0x32, 0x44);
+pub const CURSOR_COLOR_DARK: Rgb = Rgb(0x28, 0x2E, 0x3C);
 
 /// Flat top bar background color.
-pub const TOPBAR_BG: Rgb = Rgb(0x11, 0x11, 0x1b);
+pub const TOPBAR_BG: Rgb = Rgb(0x0F, 0x12, 0x18);
 /// Subtle 1px divider below the top bar.
-pub const TOPBAR_BORDER: Rgb = Rgb(0x31, 0x32, 0x44);
+pub const TOPBAR_BORDER: Rgb = Rgb(0x26, 0x2C, 0x38);
 /// Top bar text color when idle at the shell (`"wls-term"`).
-pub const TOPBAR_TEXT_IDLE: Rgb = Rgb(0xa6, 0xad, 0xc8);
+pub const TOPBAR_TEXT_IDLE: Rgb = Rgb(0xA6, 0xB0, 0xC4);
 /// Top bar text color when a foreground command is running (e.g. `"nvim"`).
-pub const TOPBAR_TEXT_ACTIVE: Rgb = Rgb(0x89, 0xb4, 0xfa);
+pub const TOPBAR_TEXT_ACTIVE: Rgb = ACCENT_COLOR;
 /// Top bar working directory label color (subtle muted tone on the left).
-pub const TOPBAR_CWD_TEXT: Rgb = Rgb(0x7f, 0x84, 0x9c);
+pub const TOPBAR_CWD_TEXT: Rgb = Rgb(0x7D, 0x87, 0x9B);
 /// Top bar scrollback offset badge color (e.g. `"[↑ 42]"`).
-pub const TOPBAR_SCROLL_BADGE: Rgb = Rgb(0xf9, 0xe2, 0xaf);
+pub const TOPBAR_SCROLL_BADGE: Rgb = Rgb(0xF9, 0xE2, 0xAF);
 /// Highlight background for mouse-selected text cells.
-pub const SELECTION_BG: Rgb = Rgb(0x45, 0x47, 0x5a);
+pub const SELECTION_BG: Rgb = Rgb(0x36, 0x41, 0x56);
 /// Highlight foreground for mouse-selected text cells.
-pub const SELECTION_FG: Rgb = Rgb(0xf5, 0xe0, 0xdc);
+pub const SELECTION_FG: Rgb = DEFAULT_FG;
 
 /// 24-bit RGB color with Wayland `Argb8888` conversion and CLI color parsing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,7 +83,8 @@ impl Rgb {
 
 fn parse_named_color(name: &str) -> Option<Rgb> {
     match name.to_ascii_lowercase().as_str() {
-        "default" | "mocha" => Some(DEFAULT_BG),
+        "default" => Some(DEFAULT_BG),
+        "mocha" | "catppuccin" => Some(Rgb(0x18, 0x18, 0x25)),
         "black" => Some(Rgb(0x00, 0x00, 0x00)),
         "charcoal" => Some(Rgb(0x12, 0x12, 0x12)),
         "slate" => Some(Rgb(0x1e, 0x29, 0x3b)),
@@ -187,6 +190,12 @@ mod tests {
 
     #[test]
     fn parses_hex_and_named_colors() {
+        assert_eq!(DEFAULT_BG, Rgb(0x14, 0x17, 0x1E));
+        assert_eq!(DEFAULT_FG, Rgb(0xDC, 0xE3, 0xF0));
+        assert_eq!(ACCENT_COLOR, Rgb(0x7F, 0xC8, 0xFF));
+        assert_eq!(Rgb::parse("default"), Ok(DEFAULT_BG));
+        assert_eq!(Rgb::parse("catppuccin"), Ok(Rgb(0x18, 0x18, 0x25)));
+        assert_eq!(Rgb::parse("mocha"), Ok(Rgb(0x18, 0x18, 0x25)));
         assert_eq!(Rgb::parse("#1e1e2e"), Ok(Rgb(0x1e, 0x1e, 0x2e)));
         assert_eq!(Rgb::parse("002b36"), Ok(Rgb(0x00, 0x2b, 0x36)));
         assert_eq!(Rgb::parse("#0f8"), Ok(Rgb(0x00, 0xff, 0x88)));

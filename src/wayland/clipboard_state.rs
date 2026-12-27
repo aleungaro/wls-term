@@ -35,7 +35,7 @@ use smithay_client_toolkit::{
 use crate::clipboard::MAX_PASTE_BYTES;
 use crate::term::percent_decode_uri_path;
 
-use super::App;
+use super::{App, flush_wayland_with_flag};
 
 const DND_URI_LIST_MIME: &str = "text/uri-list";
 
@@ -81,12 +81,14 @@ pub struct WaylandClipboard {
     active_paste_token: Option<RegistrationToken>,
     active_paste_timer: Option<RegistrationToken>,
     active_sends: Rc<Cell<usize>>,
+    flush_needed: Rc<Cell<bool>>,
 }
 
 impl WaylandClipboard {
     pub fn new(
         manager: Option<DataDeviceManagerState>,
         primary_manager: Option<PrimarySelectionManagerState>,
+        flush_needed: Rc<Cell<bool>>,
     ) -> Self {
         Self {
             seat: None,
@@ -101,7 +103,12 @@ impl WaylandClipboard {
             active_paste_token: None,
             active_paste_timer: None,
             active_sends: Rc::new(Cell::new(0)),
+            flush_needed,
         }
+    }
+
+    pub fn seat(&self) -> Option<&WlSeat> {
+        self.seat.as_ref()
     }
 
     pub fn ensure_device(&mut self, qh: &QueueHandle<App>, seat: &WlSeat) {
@@ -186,7 +193,7 @@ impl WaylandClipboard {
         source.set_selection(device, serial);
         self.owned_bytes = Some(Arc::from(text.into_bytes()));
         self.source = Some(source);
-        let _ = conn.flush();
+        let _ = flush_wayland_with_flag(conn, &self.flush_needed);
     }
 
     /// Publishes `text` as the active Wayland primary selection (middle-click buffer).
@@ -205,7 +212,7 @@ impl WaylandClipboard {
         source.set_selection(device, serial);
         self.primary_owned_bytes = Some(Arc::from(text.into_bytes()));
         self.primary_source = Some(source);
-        let _ = conn.flush();
+        let _ = flush_wayland_with_flag(conn, &self.flush_needed);
     }
 
     /// Streams owned regular clipboard bytes non-blockingly into a requesting client's pipe.
@@ -350,8 +357,8 @@ impl WaylandClipboard {
         let mime = offer.with_mime_types(|offered| pick_preferred_mime(offered))?;
 
         let read_pipe = offer.receive(mime).ok()?;
-        let _ = conn.flush();
-        self.start_read_pipe_paste(read_pipe, loop_handle, false, None);
+        let _ = flush_wayland_with_flag(conn, &self.flush_needed);
+        self.start_read_pipe_paste(read_pipe, conn, loop_handle, false, None);
         None
     }
 
@@ -378,8 +385,8 @@ impl WaylandClipboard {
         let mime = offer.with_mime_types(|offered| pick_preferred_mime(offered))?;
 
         let read_pipe = offer.receive(mime).ok()?;
-        let _ = conn.flush();
-        self.start_read_pipe_paste(read_pipe, loop_handle, false, None);
+        let _ = flush_wayland_with_flag(conn, &self.flush_needed);
+        self.start_read_pipe_paste(read_pipe, conn, loop_handle, false, None);
         None
     }
 
@@ -396,7 +403,7 @@ impl WaylandClipboard {
         } else {
             offer.set_actions(DndAction::None, DndAction::None);
         }
-        let _ = conn.flush();
+        let _ = flush_wayland_with_flag(conn, &self.flush_needed);
     }
 
     /// Receives a dropped Wayland drag-and-drop payload asynchronously, converting
@@ -412,18 +419,24 @@ impl WaylandClipboard {
         };
         let Some(mime) = offer.with_mime_types(|offered| pick_dnd_mime(offered)) else {
             offer.destroy();
-            let _ = conn.flush();
+            let _ = flush_wayland_with_flag(conn, &self.flush_needed);
             return;
         };
         let is_uri_list = mime == DND_URI_LIST_MIME;
         match offer.receive(mime) {
             Ok(read_pipe) => {
-                let _ = conn.flush();
-                self.start_read_pipe_paste(read_pipe, loop_handle, is_uri_list, Some(offer));
+                let _ = flush_wayland_with_flag(conn, &self.flush_needed);
+                self.start_read_pipe_paste(
+                    read_pipe,
+                    conn,
+                    loop_handle,
+                    is_uri_list,
+                    Some(offer),
+                );
             }
             Err(_) => {
                 offer.destroy();
-                let _ = conn.flush();
+                let _ = flush_wayland_with_flag(conn, &self.flush_needed);
             }
         }
     }
@@ -431,14 +444,19 @@ impl WaylandClipboard {
     fn start_read_pipe_paste(
         &mut self,
         read_pipe: ReadPipe,
+        conn: &Connection,
         loop_handle: &LoopHandle<'static, App>,
         is_uri_list: bool,
         dnd_offer: Option<DragOffer>,
     ) {
-        struct OwnedDragOffer(Option<DragOffer>);
+        struct OwnedDragOffer {
+            offer: Option<DragOffer>,
+            conn: Connection,
+            flush_needed: Rc<Cell<bool>>,
+        }
         impl OwnedDragOffer {
             fn finish_and_destroy(&mut self) -> bool {
-                if let Some(offer) = self.0.take() {
+                if let Some(offer) = self.offer.take() {
                     offer.finish();
                     offer.destroy();
                     true
@@ -447,7 +465,7 @@ impl WaylandClipboard {
                 }
             }
             fn destroy_now(&mut self) -> bool {
-                if let Some(offer) = self.0.take() {
+                if let Some(offer) = self.offer.take() {
                     offer.destroy();
                     true
                 } else {
@@ -457,14 +475,20 @@ impl WaylandClipboard {
         }
         impl Drop for OwnedDragOffer {
             fn drop(&mut self) {
-                let _ = self.destroy_now();
+                if self.destroy_now() {
+                    let _ = flush_wayland_with_flag(&self.conn, &self.flush_needed);
+                }
             }
         }
 
-        let mut dnd_offer = OwnedDragOffer(dnd_offer);
+        let mut dnd_offer = OwnedDragOffer {
+            offer: dnd_offer,
+            conn: conn.clone(),
+            flush_needed: Rc::clone(&self.flush_needed),
+        };
         if crate::pty::set_nonblocking(read_pipe.as_fd()).is_err() {
             // Abort cleanly without registering a potentially blocking FD in calloop.
-            // `OwnedDragOffer::drop` destroys any attached offer.
+            // `OwnedDragOffer::drop` destroys and flushes any attached offer.
             return;
         }
 
@@ -478,7 +502,7 @@ impl WaylandClipboard {
                     Ok(0) => {
                         state.clipboard.finish_active_paste(&state.loop_handle);
                         if dnd_offer.finish_and_destroy() {
-                            let _ = state.conn.flush();
+                            state.flush_wayland();
                         }
                         let text = String::from_utf8_lossy(&collected);
                         if is_uri_list {
@@ -498,7 +522,7 @@ impl WaylandClipboard {
                         if collected.len() >= MAX_PASTE_BYTES {
                             state.clipboard.finish_active_paste(&state.loop_handle);
                             if dnd_offer.finish_and_destroy() {
-                                let _ = state.conn.flush();
+                                state.flush_wayland();
                             }
                             let safe_bytes = trim_incomplete_utf8_tail(&collected);
                             let text = String::from_utf8_lossy(safe_bytes);
@@ -520,7 +544,7 @@ impl WaylandClipboard {
                     Err(_) => {
                         state.clipboard.finish_active_paste(&state.loop_handle);
                         if dnd_offer.destroy_now() {
-                            let _ = state.conn.flush();
+                            state.flush_wayland();
                         }
                         return PostAction::Remove;
                     }

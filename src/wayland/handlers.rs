@@ -42,7 +42,7 @@ use smithay_client_toolkit::{
     },
     shell::{
         WaylandSurface,
-        xdg::window::{Window, WindowConfigure, WindowHandler},
+        xdg::window::{DecorationMode, Window, WindowConfigure, WindowHandler},
     },
     shm::{Shm, ShmHandler},
 };
@@ -151,12 +151,30 @@ impl WindowHandler for App {
         self.window_state = configure.state;
         self.window_capabilities = configure.capabilities;
 
+        let prev_show_topbar = self.show_topbar;
+        if self.decoration_mode != configure.decoration_mode {
+            self.decoration_mode = configure.decoration_mode;
+            crate::log_debug!(
+                "compositor negotiated decoration_mode={:?} (topbar_mode={:?})",
+                self.decoration_mode,
+                self.topbar_mode
+            );
+        }
+        self.show_topbar = self
+            .topbar_mode
+            .is_shown(self.decoration_mode == DecorationMode::Server);
+        let topbar_changed = self.show_topbar != prev_show_topbar;
+
         let new_w = configure.new_size.0.map(|v| v.get()).unwrap_or(self.logical_width);
         let new_h = configure.new_size.1.map(|v| v.get()).unwrap_or(self.logical_height);
 
         let clamped_w = new_w.clamp(120, MAX_LOGICAL_DIM);
         let clamped_h = new_h.clamp(80, MAX_LOGICAL_DIM);
-        if self.configured && clamped_w == self.logical_width && clamped_h == self.logical_height {
+        if self.configured
+            && !topbar_changed
+            && clamped_w == self.logical_width
+            && clamped_h == self.logical_height
+        {
             return;
         }
 
@@ -165,6 +183,9 @@ impl WindowHandler for App {
         self.configured = true;
         self.frame_pending = false;
         self.update_grid_geometry();
+        if !prev_show_topbar && self.show_topbar {
+            self.refresh_foreground_command(true);
+        }
     }
 }
 
@@ -174,7 +195,137 @@ impl ActivationHandler for App {
     fn new_token(&mut self, _token: String, _data: &RequestData<()>) {}
 }
 
+/// Selects the preferred seat index for Wayland clipboard/primary-selection binding:
+/// prefers the first seat with `Keyboard` capability, falling back to the first seat with
+/// `Pointer` capability, and returning `None` for touch-only or capability-less seats.
+fn select_clipboard_seat_index(seats: &[(bool, bool)]) -> Option<usize> {
+    seats
+        .iter()
+        .position(|&(has_kbd, _)| has_kbd)
+        .or_else(|| seats.iter().position(|&(_, has_ptr)| has_ptr))
+}
+
 impl App {
+    fn seat_caps(&self, seat: &wl_seat::WlSeat) -> (bool, bool) {
+        self.seat_state
+            .info(seat)
+            .map_or((false, false), |info| (info.has_keyboard, info.has_pointer))
+    }
+
+    fn bind_keyboard_to_seat(&mut self, qh: &QueueHandle<Self>, seat: &wl_seat::WlSeat) -> bool {
+        if self.keyboard.is_some() {
+            return false;
+        }
+        if let Ok(kbd) = self.seat_state.get_keyboard_with_repeat(
+            qh,
+            seat,
+            None,
+            self.loop_handle.clone(),
+            Box::new(|state, wl_kbd, event| {
+                if state.keyboard.as_ref() == Some(wl_kbd) {
+                    state.handle_key_input(event);
+                }
+            }),
+        ) {
+            self.keyboard = Some(kbd);
+            self.keyboard_seat = Some(seat.clone());
+            self.text_input.attach_seat(qh, seat);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn bind_pointer_to_seat(&mut self, qh: &QueueHandle<Self>, seat: &wl_seat::WlSeat) -> bool {
+        if self.pointer_state.pointer.is_some() {
+            return false;
+        }
+        if let Ok(ptr) = self.seat_state.get_pointer(qh, seat) {
+            if let Some(ref mgr) = self.cursor_shape_manager {
+                self.pointer_state.cursor_shape_device = Some(mgr.get_shape_device(&ptr, qh));
+            }
+            self.pointer_state.pointer = Some(ptr);
+            self.pointer_seat = Some(seat.clone());
+            true
+        } else {
+            false
+        }
+    }
+
+    fn failover_keyboard(&mut self, qh: &QueueHandle<Self>, exclude: Option<&wl_seat::WlSeat>) {
+        if self.keyboard.is_some() {
+            return;
+        }
+        let candidates: Vec<wl_seat::WlSeat> = self.seat_state.seats().collect();
+        for seat in candidates {
+            if exclude == Some(&seat) {
+                continue;
+            }
+            let (has_kbd, _) = self.seat_caps(&seat);
+            if has_kbd && self.bind_keyboard_to_seat(qh, &seat) {
+                crate::log_debug!("failed over Wayland keyboard to another seat");
+                break;
+            }
+        }
+    }
+
+    fn failover_pointer(&mut self, qh: &QueueHandle<Self>, exclude: Option<&wl_seat::WlSeat>) {
+        if self.pointer_state.pointer.is_some() {
+            return;
+        }
+        let candidates: Vec<wl_seat::WlSeat> = self.seat_state.seats().collect();
+        for seat in candidates {
+            if exclude == Some(&seat) {
+                continue;
+            }
+            let (_, has_ptr) = self.seat_caps(&seat);
+            if has_ptr && self.bind_pointer_to_seat(qh, &seat) {
+                crate::log_debug!("failed over Wayland pointer to another seat");
+                break;
+            }
+        }
+    }
+
+    /// Ensures Wayland clipboard/primary-selection is bound only to a seat with Keyboard or
+    /// Pointer capability, preferring a Keyboard-capable seat and failing over cleanly when
+    /// capabilities or seats are removed.
+    fn ensure_clipboard_seat(&mut self, qh: &QueueHandle<Self>, exclude: Option<&wl_seat::WlSeat>) {
+        let mut eligible_seats: Vec<wl_seat::WlSeat> = Vec::new();
+        let mut eligible_caps: Vec<(bool, bool)> = Vec::new();
+        for seat in self.seat_state.seats() {
+            if exclude == Some(&seat) {
+                continue;
+            }
+            let (has_kbd, has_ptr) = self.seat_caps(&seat);
+            if has_kbd || has_ptr {
+                eligible_seats.push(seat);
+                eligible_caps.push((has_kbd, has_ptr));
+            }
+        }
+
+        if let Some(current) = self.clipboard.seat().cloned() {
+            let current_valid = exclude != Some(&current)
+                && eligible_seats.iter().any(|s| s == &current);
+            let (cur_kbd, _) = self.seat_caps(&current);
+            let any_kbd = eligible_caps.iter().any(|&(k, _)| k);
+            if current_valid && (cur_kbd || !any_kbd) {
+                return;
+            }
+            self.clipboard
+                .clear_device_for_seat(&current, &self.loop_handle);
+        }
+
+        if let Some(ref kbd_seat) = self.keyboard_seat {
+            if exclude != Some(kbd_seat) && eligible_seats.iter().any(|s| s == kbd_seat) {
+                self.clipboard.ensure_device(qh, kbd_seat);
+                return;
+            }
+        }
+        if let Some(idx) = select_clipboard_seat_index(&eligible_caps) {
+            self.clipboard.ensure_device(qh, &eligible_seats[idx]);
+        }
+    }
+
     fn release_keyboard_for_seat(&mut self, seat: &wl_seat::WlSeat) {
         if self.keyboard_seat.as_ref() != Some(seat) {
             return;
@@ -236,53 +387,40 @@ impl SeatHandler for App {
         seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
-        self.clipboard.ensure_device(qh, &seat);
-
-        if capability == Capability::Keyboard && self.keyboard.is_none() {
-            if let Ok(kbd) = self.seat_state.get_keyboard_with_repeat(
-                qh,
-                &seat,
-                None,
-                self.loop_handle.clone(),
-                Box::new(|state, wl_kbd, event| {
-                    if state.keyboard.as_ref() == Some(wl_kbd) {
-                        state.handle_key_input(event);
-                    }
-                }),
-            ) {
-                self.keyboard = Some(kbd);
-                self.keyboard_seat = Some(seat.clone());
-                self.text_input.attach_seat(qh, &seat);
-            }
+        if capability == Capability::Keyboard {
+            let _ = self.bind_keyboard_to_seat(qh, &seat);
         }
 
-        if capability == Capability::Pointer && self.pointer_state.pointer.is_none() {
-            if let Ok(ptr) = self.seat_state.get_pointer(qh, &seat) {
-                if let Some(ref mgr) = self.cursor_shape_manager {
-                    self.pointer_state.cursor_shape_device = Some(mgr.get_shape_device(&ptr, qh));
-                }
-                self.pointer_state.pointer = Some(ptr);
-                self.pointer_seat = Some(seat);
-            }
+        if capability == Capability::Pointer {
+            let _ = self.bind_pointer_to_seat(qh, &seat);
+        }
+
+        if matches!(capability, Capability::Keyboard | Capability::Pointer) {
+            self.ensure_clipboard_seat(qh, None);
         }
     }
 
     fn remove_capability(
         &mut self,
         _conn: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
         seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
         if capability == Capability::Keyboard {
             self.release_keyboard_for_seat(&seat);
+            self.failover_keyboard(qh, None);
         }
         if capability == Capability::Pointer {
             self.release_pointer_for_seat(&seat);
+            self.failover_pointer(qh, None);
+        }
+        if matches!(capability, Capability::Keyboard | Capability::Pointer) {
+            self.ensure_clipboard_seat(qh, None);
         }
     }
 
-    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+    fn remove_seat(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
         self.release_keyboard_for_seat(&seat);
         self.release_pointer_for_seat(&seat);
         if self.text_input.detach_seat(&seat) {
@@ -290,6 +428,9 @@ impl SeatHandler for App {
         }
         self.clipboard
             .clear_device_for_seat(&seat, &self.loop_handle);
+        self.failover_keyboard(qh, Some(&seat));
+        self.failover_pointer(qh, Some(&seat));
+        self.ensure_clipboard_seat(qh, Some(&seat));
     }
 }
 
@@ -298,12 +439,15 @@ impl KeyboardHandler for App {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
+        keyboard: &wl_keyboard::WlKeyboard,
         surface: &wl_surface::WlSurface,
         serial: u32,
         _: &[u32],
         _: &[Keysym],
     ) {
+        if self.keyboard.as_ref() != Some(keyboard) {
+            return;
+        }
         if self.window.wl_surface() == surface {
             self.last_serial = serial;
             if !self.url_open_children.is_empty() {
@@ -321,10 +465,13 @@ impl KeyboardHandler for App {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
+        keyboard: &wl_keyboard::WlKeyboard,
         surface: &wl_surface::WlSurface,
         _: u32,
     ) {
+        if self.keyboard.as_ref() != Some(keyboard) {
+            return;
+        }
         if self.window.wl_surface() == surface {
             if self.focused && self.term.focus_reporting {
                 self.write_pty(b"\x1b[O");
@@ -347,10 +494,13 @@ impl KeyboardHandler for App {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
+        keyboard: &wl_keyboard::WlKeyboard,
         serial: u32,
         event: KeyEvent,
     ) {
+        if self.keyboard.as_ref() != Some(keyboard) {
+            return;
+        }
         self.last_serial = serial;
         self.handle_key_input(event);
     }
@@ -359,10 +509,13 @@ impl KeyboardHandler for App {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
+        keyboard: &wl_keyboard::WlKeyboard,
         serial: u32,
         event: KeyEvent,
     ) {
+        if self.keyboard.as_ref() != Some(keyboard) {
+            return;
+        }
         self.last_serial = serial;
         self.handle_key_input(event);
     }
@@ -371,10 +524,13 @@ impl KeyboardHandler for App {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
+        keyboard: &wl_keyboard::WlKeyboard,
         serial: u32,
         _: KeyEvent,
     ) {
+        if self.keyboard.as_ref() != Some(keyboard) {
+            return;
+        }
         self.last_serial = serial;
     }
 
@@ -382,12 +538,15 @@ impl KeyboardHandler for App {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
+        keyboard: &wl_keyboard::WlKeyboard,
         _serial: u32,
         modifiers: Modifiers,
         _raw_modifiers: RawModifiers,
         _layout: u32,
     ) {
+        if self.keyboard.as_ref() != Some(keyboard) {
+            return;
+        }
         let shift_changed = self.modifiers.shift != modifiers.shift;
         let ctrl_changed = self.modifiers.ctrl != modifiers.ctrl;
         self.modifiers = modifiers;
@@ -405,9 +564,12 @@ impl PointerHandler for App {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _pointer: &wl_pointer::WlPointer,
+        pointer: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
+        if self.pointer_state.pointer.as_ref() != Some(pointer) {
+            return;
+        }
         let phys_width = self.current_phys_width();
 
         for event in events {
@@ -491,11 +653,11 @@ impl PointerHandler for App {
                                     } else {
                                         self.window.set_maximized();
                                     }
-                                    let _ = self.conn.flush();
+                                    self.flush_wayland();
                                 }
                             } else if let Some(seat) = self.pointer_seat.as_ref() {
                                 self.window.move_(seat, serial);
-                                let _ = self.conn.flush();
+                                self.flush_wayland();
                             }
                         } else if button == BTN_RIGHT {
                             self.pointer_state.clear_topbar_click();
@@ -513,7 +675,7 @@ impl PointerHandler for App {
                                         self.logical_height,
                                     );
                                     self.window.show_window_menu(seat, serial, (x, y));
-                                    let _ = self.conn.flush();
+                                    self.flush_wayland();
                                 }
                             }
                         } else {
@@ -822,3 +984,31 @@ impl ProvidesRegistryState for App {
 }
 
 delegate_dispatch2!(App);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_seat_clipboard_selector_skips_touch_only_and_prefers_keyboard() {
+        // Touch-only or capability-less seats are never selected.
+        assert_eq!(select_clipboard_seat_index(&[(false, false)]), None);
+        assert_eq!(select_clipboard_seat_index(&[]), None);
+
+        // Pointer-only seat is accepted when no keyboard seat exists.
+        assert_eq!(
+            select_clipboard_seat_index(&[(false, false), (false, true)]),
+            Some(1)
+        );
+
+        // Keyboard-capable seat is preferred over pointer-only seat for failover.
+        assert_eq!(
+            select_clipboard_seat_index(&[(false, true), (true, false)]),
+            Some(1)
+        );
+        assert_eq!(
+            select_clipboard_seat_index(&[(false, false), (true, true), (true, false)]),
+            Some(1)
+        );
+    }
+}

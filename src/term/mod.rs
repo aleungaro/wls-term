@@ -2001,12 +2001,21 @@ impl Terminal {
         }
     }
 
+    /// Restores the primary screen from alt-screen in O(1) without consuming `grid_op_budget`
+    /// so mid-chunk budget exhaustion never strands the terminal on alt-screen. Drops the
+    /// alt-screen backing allocation immediately when `clear_alt_on_leave == true` (`?1049l`/`?1047l`).
     pub(crate) fn leave_alt_screen(&mut self, clear_alt_on_leave: bool, restore_cursor: bool) {
         if let Some(saved) = self.alt_screen.take() {
             self.clean_reset = false;
             let old_alt = std::mem::replace(&mut self.cells, saved.cells);
-            self.alt_cells_cache = Some(Box::new(old_alt));
-            self.alt_cache_preserved = !clear_alt_on_leave;
+            if clear_alt_on_leave {
+                drop(old_alt);
+                self.alt_cells_cache = None;
+                self.alt_cache_preserved = false;
+            } else {
+                self.alt_cells_cache = Some(Box::new(old_alt));
+                self.alt_cache_preserved = true;
+            }
             self.grid_top = 0;
             self.selection = None;
             self.display_offset = 0;

@@ -5,10 +5,11 @@ pub mod protocols;
 
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::env;
 use std::io;
 use std::mem;
-use std::os::fd::OwnedFd;
-use std::path::PathBuf;
+use std::os::fd::{AsFd, OwnedFd};
+use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -25,6 +26,7 @@ use smithay_client_toolkit::{
         },
         client::{
             Connection, QueueHandle,
+            backend::WaylandError,
             protocol::{wl_keyboard, wl_seat, wl_shm},
         },
         csd_frame::{WindowManagerCapabilities, WindowState},
@@ -38,7 +40,7 @@ use smithay_client_toolkit::{
     },
     shell::{
         WaylandSurface,
-        xdg::window::Window,
+        xdg::window::{DecorationMode, Window},
     },
     shm::{
         Shm,
@@ -47,19 +49,20 @@ use smithay_client_toolkit::{
 };
 
 use crate::clipboard::format_paste_payload;
-use crate::config::{CursorStyle, load_config_file};
+use crate::config::{CliOverrides, CursorStyle, TopbarMode, load_config_file};
 use crate::input::{
     ComposeResult, DeadKeyComposer, KeyAction, encode_alt_scroll_key,
     encode_mouse_wheel_with_mods, translate_key,
 };
 use crate::pty::{Pty, format_display_cwd, sanitize_label};
 use crate::render::{
-    DamageRect, FrameParams,
+    DamageRect, FrameParams, UrlHintOverlay,
     canvas::Canvas,
     font::FontRenderer,
     render_frame_into,
     topbar::{TopbarTracker, topbar_height_phys},
 };
+use crate::term::color::Rgb;
 use crate::term::{
     BoundedVteParser, CursorShape, DirtyState, MAX_COLS, MAX_ROWS, MouseMode, SearchMatch, Terminal,
 };
@@ -97,6 +100,9 @@ const URL_OPEN_COOLDOWN: Duration = Duration::from_millis(300);
 const MAX_URL_OPEN_CHILDREN: usize = 4;
 const URL_REAP_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_URL_REAP_ATTEMPTS: u8 = 8;
+const MAX_URL_HINTS: usize = 128;
+const RETIRED_CLEANUP_INTERVAL: Duration = Duration::from_millis(250);
+const MAX_RETIRED_CLEANUP_ATTEMPTS: u8 = 8;
 
 /// Maximum bytes drained from the PTY per calloop dispatch so output floods cannot starve input or vsync.
 const MAX_PTY_READ_BYTES: usize = 256 * 1024;
@@ -250,6 +256,145 @@ fn next_url_reap_action(has_children: bool, attempts_left: &mut u8) -> TimeoutAc
         TimeoutAction::Drop
     } else {
         TimeoutAction::ToDuration(URL_REAP_INTERVAL)
+    }
+}
+
+/// Computes the next calloop timer action for one-shot reclamation of retired SHM buffers so
+/// post-resize memory is released promptly while guaranteeing `0.0` idle wakeups/sec once drained.
+fn next_retired_cleanup_action(has_retired: bool, attempts_left: &mut u8) -> TimeoutAction {
+    if !has_retired {
+        *attempts_left = 0;
+        return TimeoutAction::Drop;
+    }
+    *attempts_left = attempts_left.saturating_sub(1);
+    if *attempts_left == 0 {
+        TimeoutAction::Drop
+    } else {
+        TimeoutAction::ToDuration(RETIRED_CLEANUP_INTERVAL)
+    }
+}
+
+/// Generates `count` strictly prefix-free lowercase ASCII hint labels (`a..z` for `<= 26`,
+/// prefix-free 1- and 2-char combinations like `a..y`, `za..zz` for `> 26`, max `676`).
+pub(crate) fn assign_hint_labels(count: usize) -> Vec<String> {
+    let n = count.min(26 * 26);
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(n);
+    if n <= 26 {
+        for i in 0..n {
+            out.push(((b'a' + i as u8) as char).to_string());
+        }
+        return out;
+    }
+    // Choose the smallest number of 2-char prefix buckets `g` such that (26 - g) + 26*g >= n.
+    let two_char_groups = (n - 26).div_ceil(25).min(26);
+    let single_count = 26 - two_char_groups;
+    for i in 0..single_count {
+        out.push(((b'a' + i as u8) as char).to_string());
+    }
+    'outer: for g in 0..two_char_groups {
+        let first = (b'a' + (single_count + g) as u8) as char;
+        for second_idx in 0..26u8 {
+            if out.len() >= n {
+                break 'outer;
+            }
+            let second = (b'a' + second_idx) as char;
+            let mut s = String::with_capacity(2);
+            s.push(first);
+            s.push(second);
+            out.push(s);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UrlHint {
+    pub label: String,
+    pub detected: DetectedUrl,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum UrlHintAction {
+    Continue,
+    Open(String),
+    Copy(String),
+}
+
+/// Lazy keyboard URL hint picker state (allocated only while `Ctrl+Shift+O` mode is active).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct UrlHintState {
+    pub hints: Vec<UrlHint>,
+    pub typed: String,
+}
+
+impl UrlHintState {
+    fn from_urls(urls: Vec<DetectedUrl>) -> Option<Self> {
+        if urls.is_empty() {
+            return None;
+        }
+        let labels = assign_hint_labels(urls.len());
+        let hints = labels
+            .into_iter()
+            .zip(urls)
+            .map(|(label, detected)| UrlHint { label, detected })
+            .collect();
+        Some(Self {
+            hints,
+            typed: String::new(),
+        })
+    }
+
+    fn feed_ascii_letter(&mut self, ch: char, copy_to_clipboard: bool) -> UrlHintAction {
+        let lower = ch.to_ascii_lowercase();
+        if !lower.is_ascii_lowercase() {
+            return UrlHintAction::Continue;
+        }
+        let mut candidate = String::with_capacity(self.typed.len() + 1);
+        candidate.push_str(&self.typed);
+        candidate.push(lower);
+
+        if let Some(hit) = self.hints.iter().find(|h| h.label == candidate) {
+            return if copy_to_clipboard {
+                UrlHintAction::Copy(hit.detected.url.clone())
+            } else {
+                UrlHintAction::Open(hit.detected.url.clone())
+            };
+        }
+        if self.hints.iter().any(|h| h.label.starts_with(&candidate)) {
+            self.typed = candidate;
+        }
+        UrlHintAction::Continue
+    }
+
+    fn matching_count(&self) -> usize {
+        self.hints
+            .iter()
+            .filter(|h| h.label.starts_with(&self.typed))
+            .count()
+    }
+}
+
+/// Maps a detected URL onto its visible badge anchor `(screen_row, col)`.
+/// For wrapped URLs that started above the viewport (`start.abs_row < top_abs <= end.abs_row`),
+/// clamps the badge anchor to `(0, 0)` so no active hint shortcut is ever invisible.
+fn hint_overlay_anchor(detected: &DetectedUrl, top_abs: usize, rows: usize) -> Option<(usize, usize)> {
+    if rows == 0 {
+        return None;
+    }
+    if detected.start.abs_row >= top_abs {
+        let screen_row = detected.start.abs_row - top_abs;
+        if screen_row < rows {
+            Some((screen_row, detected.start.col))
+        } else {
+            None
+        }
+    } else if detected.end.abs_row >= top_abs {
+        Some((0, 0))
+    } else {
+        None
     }
 }
 
@@ -475,6 +620,37 @@ impl EventSource for PtyEventSource {
     }
 }
 
+/// Result of flushing outbound Wayland protocol messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FlushStatus {
+    Flushed,
+    WouldBlock,
+    Failed,
+}
+
+/// Flushes outbound Wayland requests, retrying `EINTR`, flagging `WouldBlock` for async
+/// write-readiness retry (never silently dropping queued requests), and logging real I/O errors.
+pub(crate) fn flush_wayland_with_flag(conn: &Connection, flush_needed: &Cell<bool>) -> FlushStatus {
+    loop {
+        match conn.flush() {
+            Ok(()) => {
+                flush_needed.set(false);
+                return FlushStatus::Flushed;
+            }
+            Err(WaylandError::Io(ref err)) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(WaylandError::Io(ref err)) if err.kind() == io::ErrorKind::WouldBlock => {
+                flush_needed.set(true);
+                return FlushStatus::WouldBlock;
+            }
+            Err(err) => {
+                flush_needed.set(false);
+                crate::log_warn!("Wayland socket flush failed: {err}");
+                return FlushStatus::Failed;
+            }
+        }
+    }
+}
+
 /// Lazy scrollback/live search state (allocated only while `Ctrl+Shift+F` search is active).
 #[derive(Default)]
 pub(crate) struct SearchState {
@@ -523,12 +699,20 @@ pub struct App {
     pub(crate) scale_120: u32,
     pub(crate) padding_logical: usize,
     pub(crate) default_font_px: f32,
+    pub(crate) topbar_mode: TopbarMode,
+    pub(crate) decoration_mode: DecorationMode,
     pub(crate) show_topbar: bool,
+    pub(crate) theme_accent: Option<Rgb>,
+    pub(crate) theme_muted: Option<Rgb>,
+    pub(crate) theme_border: Option<Rgb>,
     pub(crate) pinned_title: Option<String>,
     pub(crate) osc_title: Option<String>,
     pub(crate) osc_cwd: Option<String>,
+    pub(crate) raw_osc_cwd: Option<String>,
     pub(crate) config_path: Option<PathBuf>,
+    pub(crate) cli_overrides: CliOverrides,
     pub(crate) search: Option<SearchState>,
+    pub(crate) url_hints: Option<UrlHintState>,
     pub(crate) configured: bool,
     pub(crate) dirty: bool,
     pub(crate) force_full_redraw: bool,
@@ -538,6 +722,10 @@ pub struct App {
     pub(crate) prev_display_offset: usize,
     pub(crate) frame_pending: bool,
     pub(crate) exit: bool,
+    pub(crate) exit_code: i32,
+    pub(crate) shm_exhausted_logged: bool,
+    pub(crate) wayland_flush_needed: Rc<Cell<bool>>,
+    pub(crate) wayland_flush_armed: bool,
     pub(crate) keyboard: Option<wl_keyboard::WlKeyboard>,
     pub(crate) keyboard_seat: Option<wl_seat::WlSeat>,
     pub(crate) pointer_seat: Option<wl_seat::WlSeat>,
@@ -569,6 +757,8 @@ pub struct App {
     pub(crate) last_url_open: Option<Instant>,
     pub(crate) url_reap_timer_armed: bool,
     pub(crate) url_reap_attempts_left: u8,
+    pub(crate) retired_cleanup_armed: bool,
+    pub(crate) retired_cleanup_attempts: u8,
 }
 
 impl Drop for App {
@@ -578,6 +768,87 @@ impl Drop for App {
 }
 
 impl App {
+    /// Flushes outbound Wayland requests, arming an on-demand `Interest::WRITE` source on a
+    /// duplicated socket FD if the socket send buffer returns `WouldBlock` (auto-removed once
+    /// drained so idle wakeups stay strictly `0.0/sec`).
+    pub(crate) fn flush_wayland(&mut self) {
+        if flush_wayland_with_flag(&self.conn, &self.wayland_flush_needed) != FlushStatus::WouldBlock
+        {
+            return;
+        }
+        if self.wayland_flush_armed {
+            return;
+        }
+        match self.conn.as_fd().try_clone_to_owned() {
+            Ok(dup_fd) => {
+                let mut consecutive_wouldblock = 0u8;
+                if self
+                    .loop_handle
+                    .insert_source(
+                        Generic::new(dup_fd, Interest::WRITE, Mode::Level),
+                        move |readiness, _fd, app| {
+                            if readiness.error {
+                                app.wayland_flush_armed = false;
+                                app.wayland_flush_needed.set(false);
+                                return Ok(PostAction::Remove);
+                            }
+                            if flush_wayland_with_flag(&app.conn, &app.wayland_flush_needed)
+                                == FlushStatus::WouldBlock
+                            {
+                                consecutive_wouldblock = consecutive_wouldblock.saturating_add(1);
+                                if consecutive_wouldblock >= 64 {
+                                    app.wayland_flush_armed = false;
+                                    app.wayland_flush_needed.set(false);
+                                    crate::log_warn!(
+                                        "Wayland flush write source hit retry cap; disarming"
+                                    );
+                                    Ok(PostAction::Remove)
+                                } else {
+                                    Ok(PostAction::Continue)
+                                }
+                            } else {
+                                app.wayland_flush_armed = false;
+                                Ok(PostAction::Remove)
+                            }
+                        },
+                    )
+                    .is_ok()
+                {
+                    self.wayland_flush_armed = true;
+                    return;
+                }
+            }
+            Err(err) => {
+                crate::log_warn!("failed to duplicate Wayland fd for flush retry: {err}");
+            }
+        }
+
+        // Bounded fallback retry if epoll registration of a duplicated fd failed.
+        let mut retries_left = 16u8;
+        if self
+            .loop_handle
+            .insert_source(
+                Timer::from_duration(Duration::from_millis(4)),
+                move |_instant, _, app| {
+                    if flush_wayland_with_flag(&app.conn, &app.wayland_flush_needed)
+                        != FlushStatus::WouldBlock
+                        || retries_left == 0
+                    {
+                        app.wayland_flush_armed = false;
+                        app.wayland_flush_needed.set(false);
+                        TimeoutAction::Drop
+                    } else {
+                        retries_left -= 1;
+                        TimeoutAction::ToDuration(Duration::from_millis(4))
+                    }
+                },
+            )
+            .is_ok()
+        {
+            self.wayland_flush_armed = true;
+        }
+    }
+
     pub fn initial_grid_size(
         font: &FontRenderer,
         padding_logical: usize,
@@ -626,7 +897,7 @@ impl App {
     }
 
     pub(crate) fn on_ime_commit_text(&mut self, text: &str) {
-        if text.is_empty() {
+        if text.is_empty() || self.url_hints.is_some() {
             return;
         }
         if let Some(ref mut st) = self.search {
@@ -857,7 +1128,9 @@ impl App {
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => {
+                Err(e) => {
+                    crate::log_error!("unexpected PTY read error: {e}");
+                    self.exit_code = 1;
                     self.exit = true;
                     return;
                 }
@@ -932,6 +1205,7 @@ impl App {
 
         // OSC 7 shell working directory (preferred over /proc/<pid>/cwd when emitted).
         if let Some(next_cwd_raw) = self.term.take_osc_cwd_update() {
+            self.raw_osc_cwd = next_cwd_raw.clone().filter(|p| !p.is_empty());
             let next_cwd = next_cwd_raw
                 .map(|raw| format_display_cwd(&raw, self.pty.home_dir()))
                 .filter(|clean| !clean.is_empty());
@@ -942,6 +1216,12 @@ impl App {
                     self.dirty = true;
                 }
             }
+        }
+
+        if total_read > 0 && self.url_hints.is_some() {
+            self.url_hints = None;
+            self.force_full_redraw = true;
+            self.dirty_topbar = true;
         }
 
         if let Some(ref mut st) = self.search {
@@ -1014,7 +1294,10 @@ impl App {
                     Ok(0) => return,
                     Ok(n) => data = &data[n..],
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(_) => return,
+                    Err(e) => {
+                        crate::log_warn!("PTY write error: {e}");
+                        return;
+                    }
                 }
             }
         }
@@ -1046,7 +1329,8 @@ impl App {
                     self.pty_write_queue.drain(..n);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => {
+                Err(e) => {
+                    crate::log_warn!("PTY queued write error: {e}");
                     self.pty_write_queue.clear();
                     break;
                 }
@@ -1193,15 +1477,237 @@ impl App {
         if self.hovered_url.is_some() {
             self.refresh_hovered_url();
         }
+        self.url_hints = None;
         self.force_full_redraw = true;
         self.dirty_topbar = true;
         self.dirty = true;
     }
 
-    pub(crate) fn reload_config(&mut self) {
-        let Ok(cfg) = load_config_file(self.config_path.as_deref()) else {
-            return;
+    fn spawn_sibling_window(&mut self) {
+        let cwd = self
+            .raw_osc_cwd
+            .as_deref()
+            .filter(|p| Path::new(p).is_dir())
+            .map(String::from)
+            .or_else(|| self.pty.raw_working_directory())
+            .or_else(|| {
+                env::current_dir()
+                    .ok()
+                    .and_then(|p| p.into_os_string().into_string().ok())
+            });
+        let exe = match env::current_exe() {
+            Ok(path) => path,
+            Err(err) => {
+                crate::log_warn!("failed to resolve current executable for sibling spawn: {err}");
+                return;
+            }
         };
+        if let Err(err) =
+            crate::pty::spawn_detached_sibling(&exe, cwd.as_deref(), self.config_path.as_deref())
+        {
+            crate::log_warn!("failed to spawn sibling wls-term window: {err}");
+        } else {
+            crate::log_debug!("spawned sibling wls-term window (cwd={:?})", cwd);
+        }
+    }
+
+    fn toggle_url_hints(&mut self) {
+        if self.url_hints.is_some() {
+            self.url_hints = None;
+            self.force_full_redraw = true;
+            self.dirty_topbar = true;
+            self.dirty = true;
+            return;
+        }
+        let urls = self.term.visible_urls(MAX_URL_HINTS);
+        if let Some(state) = UrlHintState::from_urls(urls) {
+            self.search = None;
+            self.url_hints = Some(state);
+            self.force_full_redraw = true;
+            self.dirty_topbar = true;
+            self.dirty = true;
+        } else {
+            crate::log_debug!("no visible URLs found for hint picker");
+        }
+    }
+
+    fn handle_url_hint_key(&mut self, event: &KeyEvent) -> bool {
+        if self.url_hints.is_none() {
+            return false;
+        }
+        if self.modifiers.logo {
+            return true;
+        }
+        match event.keysym {
+            Keysym::Escape => {
+                self.url_hints = None;
+                self.force_full_redraw = true;
+                self.dirty_topbar = true;
+                self.dirty = true;
+                return true;
+            }
+            Keysym::O | Keysym::o if self.modifiers.ctrl && self.modifiers.shift => {
+                self.url_hints = None;
+                self.force_full_redraw = true;
+                self.dirty_topbar = true;
+                self.dirty = true;
+                return true;
+            }
+            Keysym::c | Keysym::C if self.modifiers.ctrl && !self.modifiers.shift => {
+                self.url_hints = None;
+                self.force_full_redraw = true;
+                self.dirty_topbar = true;
+                self.dirty = true;
+                return true;
+            }
+            Keysym::BackSpace => {
+                if let Some(ref mut st) = self.url_hints {
+                    st.typed.pop();
+                }
+                self.force_full_redraw = true;
+                self.dirty_topbar = true;
+                self.dirty = true;
+                return true;
+            }
+            _ => {}
+        }
+
+        if !self.modifiers.ctrl && !self.modifiers.alt {
+            let letter = event
+                .utf8
+                .as_deref()
+                .and_then(|s| s.chars().next())
+                .filter(|c| c.is_ascii_alphabetic())
+                .or_else(|| {
+                    let raw = event.keysym.raw();
+                    if (0x61..=0x7a).contains(&raw) || (0x41..=0x5a).contains(&raw) {
+                        char::from_u32(raw)
+                    } else {
+                        None
+                    }
+                });
+            if let Some(ch) = letter {
+                let copy = self.modifiers.shift || ch.is_ascii_uppercase();
+                let action = self
+                    .url_hints
+                    .as_mut()
+                    .map_or(UrlHintAction::Continue, |st| {
+                        st.feed_ascii_letter(ch, copy)
+                    });
+                match action {
+                    UrlHintAction::Open(url) => {
+                        self.url_hints = None;
+                        self.force_full_redraw = true;
+                        self.dirty_topbar = true;
+                        self.dirty = true;
+                        self.open_url_safely(&url);
+                    }
+                    UrlHintAction::Copy(url) => {
+                        self.url_hints = None;
+                        self.force_full_redraw = true;
+                        self.dirty_topbar = true;
+                        self.dirty = true;
+                        if self.last_serial != 0 {
+                            self.clipboard
+                                .copy(url, &self.qh, &self.conn, self.last_serial);
+                        }
+                    }
+                    UrlHintAction::Continue => {
+                        self.force_full_redraw = true;
+                        self.dirty_topbar = true;
+                        self.dirty = true;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn reclaim_retired_buffers(&mut self) {
+        self.retired_buffers
+            .retain(|b| b.slot().has_active_buffers());
+        if self.retired_buffers.is_empty() && self.retired_buffers.capacity() > 0 {
+            self.retired_buffers.shrink_to_fit();
+        }
+        let any_active = !self.retired_buffers.is_empty()
+            || self
+                .buffers
+                .iter()
+                .flatten()
+                .any(|b| b.slot().has_active_buffers());
+        if !any_active && self.buf_dimensions.0 > 0 && self.buf_dimensions.1 > 0 {
+            let needed_bytes = (self.buf_dimensions.0 as usize)
+                .saturating_mul(self.buf_dimensions.1 as usize)
+                .saturating_mul(4);
+            if needed_bytes > 0
+                && self
+                    .pool
+                    .as_ref()
+                    .is_some_and(|pool| should_shrink_pool(pool.len(), needed_bytes))
+            {
+                self.buffers = [None, None];
+                self.active_buffer_idx = 0;
+                self.prev_frame_dirty = DirtyState::default();
+                self.prev_frame_topbar = false;
+                self.force_full_redraw = true;
+                if let Ok(new_pool) = SlotPool::new(needed_bytes, &self.shm) {
+                    self.pool = Some(new_pool);
+                }
+            }
+        }
+    }
+
+    fn arm_retired_cleanup_timer(&mut self) {
+        self.retired_cleanup_attempts = MAX_RETIRED_CLEANUP_ATTEMPTS;
+        if self.retired_cleanup_armed {
+            return;
+        }
+        if self
+            .loop_handle
+            .insert_source(
+                Timer::from_duration(RETIRED_CLEANUP_INTERVAL),
+                |_instant, _, app| {
+                    app.reclaim_retired_buffers();
+                    let action = next_retired_cleanup_action(
+                        !app.retired_buffers.is_empty(),
+                        &mut app.retired_cleanup_attempts,
+                    );
+                    if matches!(action, TimeoutAction::Drop) {
+                        app.retired_cleanup_armed = false;
+                    }
+                    action
+                },
+            )
+            .is_ok()
+        {
+            self.retired_cleanup_armed = true;
+        } else {
+            self.retired_cleanup_attempts = 0;
+        }
+    }
+
+    pub(crate) fn reload_config(&mut self) {
+        let mut cfg = match load_config_file(self.config_path.as_deref()) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                crate::log_error!("SIGUSR1 config reload failed (keeping current config): {err}");
+                return;
+            }
+        };
+        // Re-apply CLI overrides so flags like `--no-osc52` and `--no-topbar` are never clobbered.
+        self.cli_overrides.apply_to(&mut cfg);
+
+        // Load and validate the font BEFORE mutating any terminal or App state (100% atomic rollback).
+        let mut next_font = match FontRenderer::with_font(cfg.font_size, cfg.font_path.as_deref()) {
+            Ok(font) => font,
+            Err(err) => {
+                crate::log_error!("SIGUSR1 font reload failed (keeping current config): {err}");
+                return;
+            }
+        };
+        next_font.set_scale_120(self.scale_120);
+
+        let prev_show_topbar = self.show_topbar;
         self.term.set_default_colors(cfg.foreground, cfg.background);
         self.term.set_palette(cfg.palette);
         self.term.set_cursor_color(cfg.cursor_color);
@@ -1214,17 +1720,20 @@ impl App {
         self.term.set_max_scrollback(cfg.scrollback_lines);
         self.padding_logical = cfg.padding_logical;
         self.default_font_px = cfg.font_size;
-        self.show_topbar = cfg.topbar;
-
-        if let Ok(mut next_font) = FontRenderer::with_font(cfg.font_size, cfg.font_path.as_deref())
-        {
-            next_font.set_scale_120(self.scale_120);
-            self.font = next_font;
-        } else {
-            let _ = self.font.set_base_px(cfg.font_size);
-        }
+        self.topbar_mode = cfg.topbar;
+        self.show_topbar = self
+            .topbar_mode
+            .is_shown(self.decoration_mode == DecorationMode::Server);
+        self.theme_accent = cfg.theme_accent;
+        self.theme_muted = cfg.theme_muted;
+        self.theme_border = cfg.theme_border;
+        self.font = next_font;
 
         self.update_grid_geometry();
+        if !prev_show_topbar && self.show_topbar {
+            self.refresh_foreground_command(true);
+        }
+        crate::log_info!("reloaded configuration via SIGUSR1");
     }
 
     fn recompute_search(&mut self, jump_to_match: bool) {
@@ -1377,6 +1886,10 @@ impl App {
         }
         let active_event = composed_event.as_ref().unwrap_or(&event);
 
+        if self.handle_url_hint_key(active_event) {
+            return;
+        }
+
         if self.handle_search_key(active_event) {
             return;
         }
@@ -1465,11 +1978,18 @@ impl App {
                 if self.search.is_some() {
                     self.search = None;
                 } else {
+                    self.url_hints = None;
                     self.search = Some(SearchState::default());
                 }
                 self.force_full_redraw = true;
                 self.dirty_topbar = true;
                 self.dirty = true;
+            }
+            KeyAction::SpawnSibling => {
+                self.spawn_sibling_window();
+            }
+            KeyAction::ToggleUrlHints => {
+                self.toggle_url_hints();
             }
             KeyAction::None => {}
         }
@@ -1624,6 +2144,9 @@ impl App {
         // Reclaim any retired buffers from prior sizes once the compositor releases them.
         self.retired_buffers
             .retain(|b| b.slot().has_active_buffers());
+        if self.retired_buffers.is_empty() && self.retired_buffers.capacity() > 0 {
+            self.retired_buffers.shrink_to_fit();
+        }
 
         if self.buf_dimensions != (width, height) {
             for slot in &mut self.buffers {
@@ -1638,6 +2161,9 @@ impl App {
             self.prev_frame_topbar = false;
             self.buf_dimensions = (width, height);
             self.force_full_redraw = true;
+            if !self.retired_buffers.is_empty() {
+                self.arm_retired_cleanup_timer();
+            }
         }
 
         // Only replace and shrink the `SlotPool` when zero unreleased buffers pin the old memfd.
@@ -1710,13 +2236,19 @@ impl App {
         }
 
         if self.pool.is_none() {
-            let Ok(new_pool) = SlotPool::new(needed_bytes, &self.shm) else {
-                self.pending_dirty = cur_frame_dirty;
-                self.dirty_topbar = cur_frame_topbar;
-                self.force_full_redraw = true;
-                return false;
-            };
-            self.pool = Some(new_pool);
+            match SlotPool::new(needed_bytes, &self.shm) {
+                Ok(new_pool) => self.pool = Some(new_pool),
+                Err(err) => {
+                    if !self.shm_exhausted_logged {
+                        crate::log_warn!("wl_shm SlotPool allocation failed ({needed_bytes} bytes): {err}");
+                        self.shm_exhausted_logged = true;
+                    }
+                    self.pending_dirty = cur_frame_dirty;
+                    self.dirty_topbar = cur_frame_topbar;
+                    self.force_full_redraw = true;
+                    return false;
+                }
+            }
         }
 
         let active_idx = self.active_buffer_idx & 1;
@@ -1783,7 +2315,11 @@ impl App {
                         self.dirty = true;
                         return false;
                     };
-                    if pool.resize(target_len).is_err() {
+                    if let Err(err) = pool.resize(target_len) {
+                        if !self.shm_exhausted_logged {
+                            crate::log_warn!("wl_shm SlotPool resize to {target_len} bytes failed: {err}");
+                            self.shm_exhausted_logged = true;
+                        }
                         self.pending_dirty = cur_frame_dirty;
                         self.dirty_topbar = cur_frame_topbar;
                         self.dirty = true;
@@ -1791,11 +2327,20 @@ impl App {
                     }
                 }
                 SlotAllocPlan::ReplacePool => {
-                    let Ok(new_pool) = SlotPool::new(needed_bytes, &self.shm) else {
-                        self.pending_dirty = cur_frame_dirty;
-                        self.dirty_topbar = cur_frame_topbar;
-                        self.dirty = true;
-                        return false;
+                    let new_pool = match SlotPool::new(needed_bytes, &self.shm) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            if !self.shm_exhausted_logged {
+                                crate::log_warn!(
+                                    "wl_shm SlotPool replacement failed ({needed_bytes} bytes): {err}"
+                                );
+                                self.shm_exhausted_logged = true;
+                            }
+                            self.pending_dirty = cur_frame_dirty;
+                            self.dirty_topbar = cur_frame_topbar;
+                            self.dirty = true;
+                            return false;
+                        }
                     };
                     for slot in &mut self.buffers {
                         if let Some(buf) = slot.take() {
@@ -1809,8 +2354,17 @@ impl App {
                     self.prev_frame_topbar = false;
                     target_idx = 0;
                     self.pool = Some(new_pool);
+                    if !self.retired_buffers.is_empty() {
+                        self.arm_retired_cleanup_timer();
+                    }
                 }
                 SlotAllocPlan::Reject => {
+                    if !self.shm_exhausted_logged {
+                        crate::log_warn!(
+                            "wl_shm pool cap/in-flight limit reached (needed={needed_bytes} bytes, in_flight={in_flight_buffers}, live_bytes={live_slot_bytes})"
+                        );
+                        self.shm_exhausted_logged = true;
+                    }
                     self.pending_dirty = cur_frame_dirty;
                     self.dirty_topbar = cur_frame_topbar;
                     self.dirty = true;
@@ -1824,14 +2378,24 @@ impl App {
                 self.dirty = true;
                 return false;
             };
-            let Ok((new_buf, _)) =
-                pool.create_buffer(width_i32, height_i32, stride, wl_shm::Format::Argb8888)
-            else {
-                self.pending_dirty = cur_frame_dirty;
-                self.dirty_topbar = cur_frame_topbar;
-                self.force_full_redraw = true;
-                self.dirty = true;
-                return false;
+            let new_buf = match pool.create_buffer(
+                width_i32,
+                height_i32,
+                stride,
+                wl_shm::Format::Argb8888,
+            ) {
+                Ok((buf, _)) => buf,
+                Err(err) => {
+                    if !self.shm_exhausted_logged {
+                        crate::log_warn!("wl_shm create_buffer ({width}x{height}) failed: {err}");
+                        self.shm_exhausted_logged = true;
+                    }
+                    self.pending_dirty = cur_frame_dirty;
+                    self.dirty_topbar = cur_frame_topbar;
+                    self.force_full_redraw = true;
+                    self.dirty = true;
+                    return false;
+                }
             };
             self.buffers[target_idx] = Some(new_buf);
             render_dirty.all = true;
@@ -1861,13 +2425,22 @@ impl App {
 
         let mut canvas = Canvas::new(raw_slice, width as usize, height as usize);
         let active_cmd = self.topbar.active_command();
-        let search_banner = self.search.as_ref().map(|st| {
-            if st.matches.is_empty() {
-                format!("/ {}  [0/0]", st.query)
+        let search_banner = if let Some(ref st) = self.url_hints {
+            let count = st.matching_count();
+            if st.typed.is_empty() {
+                Some(format!("URL hints ({count})  [a-z: open, Shift: copy, Esc: cancel]"))
             } else {
-                format!("/ {}  [{}/{}]", st.query, st.active_idx + 1, st.matches.len())
+                Some(format!("URL hints ({count})  /{}", st.typed))
             }
-        });
+        } else {
+            self.search.as_ref().map(|st| {
+                if st.matches.is_empty() {
+                    format!("/ {}  [0/0]", st.query)
+                } else {
+                    format!("/ {}  [{}/{}]", st.query, st.active_idx + 1, st.matches.len())
+                }
+            })
+        };
         let topbar_label = search_banner
             .as_deref()
             .or(self.pinned_title.as_deref())
@@ -1879,6 +2452,25 @@ impl App {
             Some(st) if !st.matches.is_empty() => (st.matches.as_slice(), Some(st.active_idx)),
             _ => (&[][..], None),
         };
+        let url_hint_overlays: Vec<UrlHintOverlay<'_>> = match self.url_hints.as_ref() {
+            Some(st) => {
+                let top_abs = self.term.screen_to_abs_row(0);
+                st.hints
+                    .iter()
+                    .filter(|h| h.label.starts_with(&st.typed))
+                    .filter_map(|h| {
+                        let (screen_row, col) =
+                            hint_overlay_anchor(&h.detected, top_abs, self.term.rows)?;
+                        Some(UrlHintOverlay {
+                            label: h.label.as_str(),
+                            screen_row,
+                            col,
+                        })
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        };
 
         render_frame_into(
             &mut canvas,
@@ -1889,6 +2481,9 @@ impl App {
                 topbar_cwd,
                 has_active_command: search_banner.is_some() || active_cmd.is_some(),
                 show_topbar: self.show_topbar,
+                theme_accent: self.theme_accent,
+                theme_muted: self.theme_muted,
+                theme_border: self.theme_border,
                 bell_active: self.bell_active,
                 close_button: self.pointer_state.close_button_state(),
                 focused: self.focused,
@@ -1897,8 +2492,10 @@ impl App {
                 dirty: render_dirty,
                 dirty_topbar: render_dirty_topbar,
                 hovered_url: self.hovered_url.as_ref().map(|h| (h.start, h.end)),
+                search_banner: search_banner.as_deref(),
                 search_matches,
                 search_active,
+                url_hints: &url_hint_overlays,
                 preedit: self.text_input.active_preedit(),
             },
             &mut self.damage_buf,
@@ -1963,8 +2560,10 @@ impl App {
             self.prev_focused = self.focused;
             self.prev_display_offset = self.term.display_offset;
             self.dirty = false;
+            self.shm_exhausted_logged = false;
             let ime_rect = self.ime_cursor_rectangle();
-            self.text_input.update_cursor_rectangle(&self.conn, ime_rect);
+            self.text_input
+                .update_cursor_rectangle(&self.conn, &self.wayland_flush_needed, ime_rect);
             return true;
         }
 
@@ -2123,6 +2722,50 @@ mod tests {
             .dispatch(Some(Duration::from_millis(10)), &mut write_events)
             .expect("dispatch after disarm");
         assert_eq!(write_events, 1);
+    }
+
+    #[test]
+    fn dup_fd_write_flush_source_coexists_with_read_source_and_self_removes() {
+        let mut event_loop: calloop::EventLoop<'_, usize> =
+            calloop::EventLoop::try_new().expect("create event loop");
+        let handle = event_loop.handle();
+        let (sock, _peer) = UnixStream::pair().expect("unix socket pair");
+        let dup_fd = sock
+            .as_fd()
+            .try_clone_to_owned()
+            .expect("dup socket fd");
+
+        let _read_tok = handle
+            .insert_source(
+                Generic::new(sock, Interest::READ, Mode::Level),
+                |_, _, _| Ok(PostAction::Continue),
+            )
+            .expect("insert read source");
+
+        // Registering the dup'd FD with Interest::WRITE must not fail with epoll EEXIST.
+        handle
+            .insert_source(
+                Generic::new(dup_fd, Interest::WRITE, Mode::Level),
+                |readiness, _, count| {
+                    if readiness.writable {
+                        *count += 1;
+                    }
+                    Ok(PostAction::Remove)
+                },
+            )
+            .expect("insert dup write flush source");
+
+        let mut flushes = 0usize;
+        event_loop
+            .dispatch(Some(Duration::from_millis(50)), &mut flushes)
+            .expect("dispatch write flush");
+        assert_eq!(flushes, 1);
+
+        // Auto-removed after flushing -> 0 further wakeups.
+        event_loop
+            .dispatch(Some(Duration::from_millis(10)), &mut flushes)
+            .expect("dispatch idle");
+        assert_eq!(flushes, 1);
     }
 
     #[test]
@@ -2401,5 +3044,147 @@ mod tests {
             plan_slot_allocation(fhd, 0, 0, 0, MAX_SHM_BUFFER_BYTES + 4),
             SlotAllocPlan::Reject
         );
+    }
+
+    #[test]
+    fn url_hint_labels_are_strictly_prefix_free_for_small_and_large_sets() {
+        assert!(assign_hint_labels(0).is_empty());
+
+        let small = assign_hint_labels(26);
+        assert_eq!(small.len(), 26);
+        assert_eq!(small[0], "a");
+        assert_eq!(small[25], "z");
+
+        for count in [27usize, 30, 52, 80, 128] {
+            let labels = assign_hint_labels(count);
+            assert_eq!(labels.len(), count);
+            for (i, a) in labels.iter().enumerate() {
+                assert!(!a.is_empty() && a.len() <= 2);
+                assert!(a.bytes().all(|b| b.is_ascii_lowercase()));
+                for (j, b) in labels.iter().enumerate() {
+                    if i != j {
+                        assert!(
+                            !b.starts_with(a.as_str()),
+                            "count={count}: label {a:?} must not be a prefix of {b:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn url_hint_state_machine_opens_copies_filters_and_handles_two_char_hints() {
+        use crate::clipboard::GridPoint;
+
+        let make_url = |idx: usize| DetectedUrl {
+            start: GridPoint { abs_row: idx, col: 0 },
+            end: GridPoint { abs_row: idx, col: 20 },
+            url: format!("https://example.com/{idx}"),
+        };
+
+        // 1-char mode (3 URLs -> a, b, c): lowercase opens, uppercase/shift copies.
+        let mut st = UrlHintState::from_urls((0..3).map(make_url).collect()).expect("hints");
+        assert_eq!(st.matching_count(), 3);
+        assert_eq!(
+            st.feed_ascii_letter('b', false),
+            UrlHintAction::Open("https://example.com/1".to_string())
+        );
+        assert_eq!(
+            st.feed_ascii_letter('C', true),
+            UrlHintAction::Copy("https://example.com/2".to_string())
+        );
+
+        // 2-char mode (30 URLs -> a..y + za..ze): typing 'z' narrows to 5 hints, 'd' selects #28.
+        let mut big = UrlHintState::from_urls((0..30).map(make_url).collect()).expect("big hints");
+        assert_eq!(big.feed_ascii_letter('z', false), UrlHintAction::Continue);
+        assert_eq!(big.typed, "z");
+        assert_eq!(big.matching_count(), 5);
+        // Invalid second char ('q' not in za..ze) leaves typed prefix untouched.
+        assert_eq!(big.feed_ascii_letter('q', false), UrlHintAction::Continue);
+        assert_eq!(big.typed, "z");
+        // Valid second char with Shift copies the matching URL.
+        assert_eq!(
+            big.feed_ascii_letter('d', true),
+            UrlHintAction::Copy("https://example.com/28".to_string())
+        );
+
+        // Top-edge wrapped URLs (start above viewport, end inside viewport) clamp badge to (0, 0).
+        let wrapped_top = DetectedUrl {
+            start: GridPoint { abs_row: 8, col: 45 },
+            end: GridPoint { abs_row: 10, col: 12 },
+            url: "https://example.com/wrapped".to_string(),
+        };
+        assert_eq!(hint_overlay_anchor(&wrapped_top, 10, 24), Some((0, 0)));
+        assert_eq!(hint_overlay_anchor(&wrapped_top, 11, 24), None);
+        assert_eq!(hint_overlay_anchor(&wrapped_top, 8, 24), Some((0, 45)));
+        assert_eq!(hint_overlay_anchor(&wrapped_top, 0, 8), None);
+    }
+
+    #[test]
+    fn retired_shm_cleanup_timer_drops_immediately_when_drained_or_exhausted() {
+        let mut attempts = MAX_RETIRED_CLEANUP_ATTEMPTS;
+        assert!(matches!(
+            next_retired_cleanup_action(false, &mut attempts),
+            TimeoutAction::Drop
+        ));
+        assert_eq!(attempts, 0);
+
+        let mut bounded = MAX_RETIRED_CLEANUP_ATTEMPTS;
+        for _ in 1..MAX_RETIRED_CLEANUP_ATTEMPTS {
+            assert!(matches!(
+                next_retired_cleanup_action(true, &mut bounded),
+                TimeoutAction::ToDuration(d) if d == RETIRED_CLEANUP_INTERVAL
+            ));
+        }
+        assert!(matches!(
+            next_retired_cleanup_action(true, &mut bounded),
+            TimeoutAction::Drop
+        ));
+        assert_eq!(bounded, 0);
+    }
+
+    #[test]
+    fn topbar_auto_and_theme_reload_preserve_cli_overrides() {
+        // topbar = auto transitions cleanly between SSD (hidden) and CSD (shown).
+        assert!(!TopbarMode::Auto.is_shown(true));
+        assert!(TopbarMode::Auto.is_shown(false));
+        assert!(TopbarMode::On.is_shown(true));
+        assert!(!TopbarMode::Off.is_shown(false));
+
+        // Simulates SIGUSR1 theme reload + CliOverrides re-application.
+        let dir = env::temp_dir().join(format!("wls_term_wayland_reload_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let theme_path = dir.join("theme.conf");
+        let cfg_path = dir.join("config");
+        std::fs::write(
+            &theme_path,
+            "bg = #101218\nfg = #e0e6f0\naccent = #7fc8ff\nmuted = #7a8396\nborder = #2a3140\n",
+        )
+        .expect("write theme");
+        std::fs::write(
+            &cfg_path,
+            format!("theme = {}\ntopbar = on\nosc52 = true\n", theme_path.display()),
+        )
+        .expect("write cfg");
+
+        let mut cfg = load_config_file(Some(&cfg_path)).expect("load config");
+        let overrides = CliOverrides {
+            topbar: Some(TopbarMode::Off),
+            osc52: Some(false),
+            background: Some(Rgb(0x01, 0x02, 0x03)),
+            ..CliOverrides::default()
+        };
+        overrides.apply_to(&mut cfg);
+
+        assert_eq!(cfg.background, Rgb(0x01, 0x02, 0x03));
+        assert_eq!(cfg.foreground, Rgb(0xe0, 0xe6, 0xf0));
+        assert_eq!(cfg.theme_accent, Some(Rgb(0x7f, 0xc8, 0xff)));
+        assert_eq!(cfg.theme_muted, Some(Rgb(0x7a, 0x83, 0x96)));
+        assert_eq!(cfg.theme_border, Some(Rgb(0x2a, 0x31, 0x40)));
+        assert_eq!(cfg.topbar, TopbarMode::Off);
+        assert!(!cfg.osc52);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

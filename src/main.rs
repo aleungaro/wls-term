@@ -4,6 +4,7 @@ mod cli;
 mod clipboard;
 mod config;
 mod input;
+mod log;
 #[allow(unsafe_code)]
 mod pty;
 mod render;
@@ -14,6 +15,8 @@ mod wayland;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::env;
+#[cfg(any(feature = "bench", test))]
+use std::ffi::{OsStr, OsString};
 use std::process;
 use std::rc::Rc;
 use std::time::Instant;
@@ -38,12 +41,15 @@ use smithay_client_toolkit::{
     },
     shell::{
         WaylandSurface,
-        xdg::{XdgShell, window::WindowDecorations},
+        xdg::{
+            XdgShell,
+            window::{DecorationMode, WindowDecorations},
+        },
     },
     shm::Shm,
 };
 
-use config::{AppConfig, CursorStyle};
+use config::{AppConfig, CliOverrides, CursorStyle};
 use pty::Pty;
 use render::{font::FontRenderer, topbar::TopbarTracker};
 use term::{BoundedVteParser, CursorShape, DirtyState, Terminal};
@@ -54,27 +60,86 @@ use wayland::{
     protocols::{FractionalScaleState, TextInputState},
 };
 
+#[cfg(any(feature = "bench", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BenchMode {
+    Full { json: bool },
+    Mem { json: bool },
+}
+
+/// Detects `--bench` / `--bench-mem` / `--bench-json` ONLY in `wls-term`'s own option prefix:
+/// stops immediately at `-e` or `--`, skips values belonging to value-taking CLI flags
+/// (e.g. `-t --bench` or `-e prog --bench` are NEVER misclassified as benchmark invocations),
+/// and returns `None` cleanly without panicking on invalid UTF-8 `OsStr` arguments.
+#[cfg(any(feature = "bench", test))]
+fn detect_bench_mode<I, S>(args: I) -> Option<BenchMode>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let collected: Vec<OsString> = args
+        .into_iter()
+        .map(|s| s.as_ref().to_os_string())
+        .collect();
+    let mut bench = false;
+    let mut bench_mem = false;
+    let mut bench_json = false;
+    let mut idx = 0;
+    while idx < collected.len() {
+        let Some(arg) = collected[idx].to_str() else {
+            return None;
+        };
+        match arg {
+            "-e" | "--" => break,
+            "-c" | "--config" | "-b" | "--bg" | "--background" | "-s" | "--scrollback" | "-D"
+            | "--working-directory" | "-t" | "--title" | "--app-id" | "--class" => {
+                idx += 2;
+                continue;
+            }
+            "--bench" => bench = true,
+            "--bench-mem" => bench_mem = true,
+            "--bench-json" => bench_json = true,
+            _ => {}
+        }
+        idx += 1;
+    }
+    if bench_mem {
+        Some(BenchMode::Mem { json: bench_json })
+    } else if bench || bench_json {
+        Some(BenchMode::Full { json: bench_json })
+    } else {
+        None
+    }
+}
+
 fn main() {
     #[cfg(feature = "bench")]
     {
-        let args: Vec<String> = env::args().skip(1).collect();
-        if args.iter().any(|a| a == "--bench" || a == "--bench-mem") {
-            let mem_only = args.iter().any(|a| a == "--bench-mem");
-            if let Err(err) = bench::run_bench(mem_only) {
+        if let Some(mode) = detect_bench_mode(env::args_os().skip(1)) {
+            let (mem_only, json) = match mode {
+                BenchMode::Full { json } => (false, json),
+                BenchMode::Mem { json } => (true, json),
+            };
+            if let Err(err) = bench::run_bench(mem_only, json) {
                 eprintln!("{APP_NAME}: bench error: {err}");
                 process::exit(1);
             }
             return;
         }
     }
-    let cfg = cli::parse_cli_or_exit();
-    if let Err(err) = run(cfg) {
-        eprintln!("{APP_NAME}: {err}");
-        process::exit(1);
+    let (cfg, cli_overrides, verbose) = cli::parse_cli_or_exit();
+    log::init(verbose);
+    match run(cfg, cli_overrides) {
+        Ok(0) => {}
+        Ok(code) => process::exit(code),
+        Err(err) => {
+            eprintln!("{APP_NAME}: {err}");
+            process::exit(1);
+        }
     }
 }
 
-fn run(cfg: AppConfig) -> Result<(), String> {
+fn run(cfg: AppConfig, cli_overrides: CliOverrides) -> Result<i32, String> {
     let conn = Connection::connect_to_env().map_err(|e| {
         format!("failed to connect to Wayland compositor (is WAYLAND_DISPLAY set?): {e}")
     })?;
@@ -117,12 +182,18 @@ fn run(cfg: AppConfig) -> Result<(), String> {
     let fractional_scale =
         FractionalScaleState::bind_and_attach(&globals, &qh, window.wl_surface());
     let text_input = TextInputState::bind(&globals, &qh);
+    let wayland_flush_needed = Rc::new(Cell::new(false));
     window.commit();
-    let _ = conn.flush();
+    let _ = wayland::flush_wayland_with_flag(&conn, &wayland_flush_needed);
+
+    let initial_decoration_mode = DecorationMode::Client;
+    let initial_show_topbar = cfg
+        .topbar
+        .is_shown(initial_decoration_mode == DecorationMode::Server);
 
     let font = FontRenderer::with_font(cfg.font_size, cfg.font_path.as_deref())?;
     let (init_cols, init_rows) =
-        App::initial_grid_size(&font, cfg.padding_logical, cfg.topbar);
+        App::initial_grid_size(&font, cfg.padding_logical, initial_show_topbar);
     let (mut pty, pty_poll_fd) = if let Some(ref cmd) = cfg.command {
         let program = cmd.first().map(String::as_str);
         let extra_args: Vec<&str> = cmd.iter().skip(1).map(String::as_str).collect();
@@ -164,19 +235,34 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         )
         .map_err(|e| format!("failed to register PTY fd in event loop: {e}"))?;
 
-    if let Ok(sigusr1_fd) = pty::create_sigusr1_fd() {
-        let _ = loop_handle.insert_source(
-            Generic::new(sigusr1_fd, Interest::READ, Mode::Level),
-            |_readiness, fd, app| {
-                if pty::drain_signalfd(std::os::fd::AsFd::as_fd(&**fd)) {
-                    app.reload_config();
-                }
-                Ok(PostAction::Continue)
-            },
-        );
+    match pty::create_signal_fd() {
+        Ok(signal_fd) => {
+            if let Err(err) = loop_handle.insert_source(
+                Generic::new(signal_fd, Interest::READ, Mode::Level),
+                |_readiness, fd, app| {
+                    let events = pty::drain_signalfd(std::os::fd::AsFd::as_fd(&**fd));
+                    if events.terminate {
+                        crate::log_info!("received termination signal; shutting down cleanly");
+                        app.pty.terminate_process_group();
+                        app.exit = true;
+                        return Ok(PostAction::Remove);
+                    }
+                    if events.reload {
+                        app.reload_config();
+                    }
+                    Ok(PostAction::Continue)
+                },
+            ) {
+                pty::unblock_handled_signals();
+                crate::log_warn!("failed to register signalfd in event loop: {err}");
+            }
+        }
+        Err(err) => {
+            crate::log_warn!("failed to create signalfd for SIGUSR1/SIGTERM/SIGINT: {err}");
+        }
     }
 
-    let initial_cwd = if cfg.topbar {
+    let initial_cwd = if initial_show_topbar {
         pty.working_directory()
     } else {
         None
@@ -209,7 +295,11 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         fractional_scale,
         text_input,
         cursor_shape_manager,
-        clipboard: WaylandClipboard::new(data_device_manager, primary_selection_manager),
+        clipboard: WaylandClipboard::new(
+            data_device_manager,
+            primary_selection_manager,
+            Rc::clone(&wayland_flush_needed),
+        ),
         pointer_state: PointerState::default(),
         last_serial: 0,
         window,
@@ -232,12 +322,20 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         scale_120: MIN_SCALE_120,
         padding_logical: cfg.padding_logical,
         default_font_px: cfg.font_size,
-        show_topbar: cfg.topbar,
+        topbar_mode: cfg.topbar,
+        decoration_mode: initial_decoration_mode,
+        show_topbar: initial_show_topbar,
+        theme_accent: cfg.theme_accent,
+        theme_muted: cfg.theme_muted,
+        theme_border: cfg.theme_border,
         pinned_title: cfg.title,
         osc_title: None,
         osc_cwd: None,
+        raw_osc_cwd: None,
         config_path: cfg.config_path,
+        cli_overrides,
         search: None,
+        url_hints: None,
         configured: false,
         dirty: true,
         force_full_redraw: true,
@@ -247,6 +345,10 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         prev_display_offset: 0,
         frame_pending: false,
         exit: false,
+        exit_code: 0,
+        shm_exhausted_logged: false,
+        wayland_flush_needed,
+        wayland_flush_armed: false,
         keyboard: None,
         keyboard_seat: None,
         pointer_seat: None,
@@ -276,6 +378,8 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         last_url_open: None,
         url_reap_timer_armed: false,
         url_reap_attempts_left: 0,
+        retired_cleanup_armed: false,
+        retired_cleanup_attempts: 0,
     };
 
     while !app.exit {
@@ -293,10 +397,60 @@ fn run(cfg: AppConfig) -> Result<(), String> {
             && (!app.term.sync_update || app.sync_timed_out)
         {
             if app.draw() {
-                let _ = conn.flush();
+                app.flush_wayland();
             }
+        }
+        if app.wayland_flush_needed.get() && !app.wayland_flush_armed {
+            app.flush_wayland();
         }
     }
 
-    Ok(())
+    Ok(app.exit_code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BenchMode, detect_bench_mode};
+    use std::ffi::OsString;
+
+    #[test]
+    fn bench_flag_detection_stops_at_command_delimiters_and_option_values() {
+        assert_eq!(detect_bench_mode(["--bench"]), Some(BenchMode::Full { json: false }));
+        assert_eq!(
+            detect_bench_mode(["--bench", "--bench-json"]),
+            Some(BenchMode::Full { json: true })
+        );
+        assert_eq!(
+            detect_bench_mode(["--bench-json"]),
+            Some(BenchMode::Full { json: true })
+        );
+        assert_eq!(
+            detect_bench_mode(["--bench-mem"]),
+            Some(BenchMode::Mem { json: false })
+        );
+        assert_eq!(
+            detect_bench_mode(["--bench-mem", "--bench-json"]),
+            Some(BenchMode::Mem { json: true })
+        );
+        // Never intercept child command args after `-e` or `--` or option values!
+        assert_eq!(detect_bench_mode(["-e", "cargo", "--bench"]), None);
+        assert_eq!(detect_bench_mode(["--", "my-tool", "--bench-mem"]), None);
+        assert_eq!(detect_bench_mode(["-e", "--bench-json"]), None);
+        assert_eq!(detect_bench_mode(["-t", "--bench"]), None);
+        assert_eq!(detect_bench_mode(["--title", "--bench-mem", "-D", "--bench"]), None);
+        assert_eq!(detect_bench_mode(["--no-topbar", "--", "--bench"]), None);
+
+        // Non-UTF-8 arguments never panic (whether before or after command delimiters).
+        use std::os::unix::ffi::OsStringExt;
+        let bad = OsString::from_vec(vec![0xff, 0xfe]);
+        assert_eq!(detect_bench_mode([bad.clone(), OsString::from("--bench")]), None);
+        assert_eq!(
+            detect_bench_mode([OsString::from("-e"), bad.clone(), OsString::from("--bench")]),
+            None
+        );
+        assert_eq!(
+            detect_bench_mode([OsString::from("-t"), bad, OsString::from("--bench")]),
+            Some(BenchMode::Full { json: false })
+        );
+    }
 }

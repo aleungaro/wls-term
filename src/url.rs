@@ -322,23 +322,137 @@ pub fn detect_url_in_line(
     None
 }
 
+/// Scans a logical line of `(char, GridPoint)` cells and appends all valid plain-text
+/// `http://` and `https://` URLs into `out` (bounded by `max_urls`).
+pub fn detect_all_urls_in_line(
+    line_chars: &[(char, GridPoint)],
+    out: &mut Vec<DetectedUrl>,
+    max_urls: usize,
+) {
+    let mut i = 0usize;
+    let mut failed_retries = 0usize;
+    while i < line_chars.len() && out.len() < max_urls {
+        let Some(scheme_len) = scheme_prefix_len(line_chars, i) else {
+            i += 1;
+            continue;
+        };
+        if i > 0 && line_chars[i - 1].0.is_ascii_alphanumeric() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let Some(&(first_host_ch, _)) = line_chars.get(start + scheme_len) else {
+            break;
+        };
+        if !(first_host_ch.is_ascii_alphanumeric() || first_host_ch == '[') {
+            i = start + scheme_len;
+            continue;
+        }
+
+        let mut orig_end = start + scheme_len;
+        let mut byte_len = scheme_len;
+        while orig_end < line_chars.len() {
+            let ch = line_chars[orig_end].0;
+            if is_forbidden_url_char(ch) {
+                break;
+            }
+            byte_len += ch.len_utf8();
+            orig_end += 1;
+            if byte_len > MAX_URL_BYTES + 32 {
+                break;
+            }
+        }
+
+        let mut open_paren = 0usize;
+        let mut close_paren = 0usize;
+        let mut open_bracket = 0usize;
+        let mut close_bracket = 0usize;
+        let mut open_brace = 0usize;
+        let mut close_brace = 0usize;
+        for &(c, _) in &line_chars[start..orig_end] {
+            match c {
+                '(' => open_paren += 1,
+                ')' => close_paren += 1,
+                '[' => open_bracket += 1,
+                ']' => close_bracket += 1,
+                '{' => open_brace += 1,
+                '}' => close_brace += 1,
+                _ => {}
+            }
+        }
+
+        let mut end_excl = orig_end;
+        while end_excl > start + scheme_len {
+            let last = line_chars[end_excl - 1].0;
+            let should_trim = match last {
+                '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '>' => true,
+                ')' if close_paren > open_paren => {
+                    close_paren -= 1;
+                    true
+                }
+                ']' if close_bracket > open_bracket => {
+                    close_bracket -= 1;
+                    true
+                }
+                '}' if close_brace > open_brace => {
+                    close_brace -= 1;
+                    true
+                }
+                _ => false,
+            };
+            if should_trim {
+                end_excl -= 1;
+            } else {
+                break;
+            }
+        }
+
+        if end_excl > start + scheme_len {
+            let candidate: String = line_chars[start..end_excl].iter().map(|&(c, _)| c).collect();
+            if validate_http_url(&candidate).is_some() {
+                out.push(DetectedUrl {
+                    url: candidate,
+                    start: line_chars[start].1,
+                    end: line_chars[end_excl - 1].1,
+                });
+                i = orig_end;
+                continue;
+            }
+            failed_retries += 1;
+            if failed_retries >= MAX_CANDIDATE_RETRIES {
+                break;
+            }
+            i = start + scheme_len;
+        } else {
+            i = orig_end.max(start + scheme_len);
+        }
+    }
+}
+
 /// Re-validates `url` via [`validate_http_url`] and launches `xdg-open` detached from stdio.
 pub fn spawn_url_opener(url: &str) -> Option<Child> {
     let safe = validate_http_url(url)?;
+    let mut last_err: Option<std::io::Error> = None;
     for &program in XDG_OPEN_PATHS {
-        match Command::new(program)
-            .arg(safe)
+        let mut cmd = Command::new(program);
+        cmd.arg(safe)
             .env_remove("XDG_ACTIVATION_TOKEN")
             .env_remove("DESKTOP_STARTUP_ID")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+            .stderr(Stdio::null());
+        match crate::pty::spawn_command_unblocked_signals(&mut cmd) {
             Ok(child) => return Some(child),
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(_) => return None,
+            Err(err) => {
+                crate::log_warn!("failed to spawn '{program}' for URL: {err}");
+                last_err = Some(err);
+                break;
+            }
         }
+    }
+    if last_err.is_none() {
+        crate::log_warn!("xdg-open not found in standard paths; cannot open URL");
     }
     None
 }

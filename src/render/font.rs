@@ -15,7 +15,7 @@ use ttf_parser::{Face, GlyphId};
 use crate::term::color::Rgb;
 
 use super::canvas::{Canvas, fast_div255};
-use super::font_mmap::MappedFont;
+use super::font_mmap::{FontOpenOutcome, MappedFont};
 use super::raster::{RasterizedGlyph, empty_glyph, rasterize_glyph_with_scratch};
 
 /// Strict 2 MiB ceiling across the 2-generation (`hot` + `cold`) non-ASCII/UI glyph cache.
@@ -28,7 +28,8 @@ const FALLBACK_FONT_PATH: &str = "/usr/share/fonts/noto/NotoSansMono-Regular.ttf
 /// Maximum lazily-mapped fallback fonts in the multi-font chain to keep RSS bounded.
 const MAX_FALLBACK_FONTS: usize = 6;
 /// Hard aggregate heap cap for fallback fonts that cannot be safely mmap'd (e.g. overlayfs/tmpfs/NFS).
-const MAX_OWNED_FALLBACK_BYTES: usize = 8 * 1024 * 1024;
+/// Sized at 24 MiB so large CJK collections (`NotoSansCJK-Regular.ttc` ~20 MiB) still load alongside Latin/Symbols.
+const MAX_OWNED_FALLBACK_BYTES: usize = 24 * 1024 * 1024;
 /// Role-grouped fallback font chain: picks at most one installed font per role group so
 /// abundant Latin monospace fonts can never starve Symbols or CJK coverage.
 const FALLBACK_FONT_GROUPS: &[&[&str]] = &[
@@ -437,6 +438,9 @@ impl FontRenderer {
         self.hot_bytes = 0;
         self.cold_bytes = 0;
         let _ = mem::take(&mut self.metrics_cache);
+        if self.raster_scratch.capacity().saturating_mul(size_of::<f32>()) > 64 * 1024 {
+            self.raster_scratch = Vec::new();
+        }
 
         let (cell_w, cell_h, baseline) = self.metrics_for_px(self.px);
         self.cell_width = cell_w;
@@ -777,8 +781,18 @@ fn ensure_fallback_chain<'a>(
             }
             for &path in group {
                 let remaining_owned = MAX_OWNED_FALLBACK_BYTES.saturating_sub(owned_total);
-                let Some(mapped) = MappedFont::open_with_owned_limit(path, remaining_owned) else {
-                    continue;
+                let mapped = match MappedFont::try_open_with_owned_limit(path, remaining_owned) {
+                    FontOpenOutcome::Loaded(mapped) => mapped,
+                    FontOpenOutcome::SkippedOwnedCap {
+                        file_bytes,
+                        limit_bytes,
+                    } => {
+                        crate::log_warn!(
+                            "skipping fallback font '{path}' ({file_bytes} bytes exceeds remaining owned fallback cap of {limit_bytes} bytes)"
+                        );
+                        continue;
+                    }
+                    FontOpenOutcome::Unavailable => continue,
                 };
                 let fid = mapped.file_id();
                 if seen.contains(&fid) {
@@ -790,6 +804,10 @@ fn ensure_fallback_chain<'a>(
                     seen.push(fid);
                     loaded.push(mapped);
                     break;
+                } else {
+                    crate::log_warn!(
+                        "skipping fallback font '{path}': unsupported or corrupt TrueType/OpenType face"
+                    );
                 }
             }
         }
@@ -865,15 +883,39 @@ fn rasterize_with_face<'a>(
 }
 
 fn load_primary_font(config_font_path: Option<&str>) -> Result<MappedFont, String> {
-    if let Ok(custom) = env::var("WLS_TERM_FONT") {
-        if let Some(mapped) = MappedFont::open(&custom) {
-            return Ok(mapped);
+    let env_font = env::var("WLS_TERM_FONT").ok();
+    load_primary_font_with(env_font.as_deref(), config_font_path)
+}
+
+fn load_primary_font_with(
+    env_font: Option<&str>,
+    config_font_path: Option<&str>,
+) -> Result<MappedFont, String> {
+    if let Some(custom) = env_font.map(str::trim).filter(|s| !s.is_empty()) {
+        match MappedFont::open(custom) {
+            Some(mapped) if Face::parse(mapped.as_bytes(), 0).is_ok() => return Ok(mapped),
+            Some(_) => {
+                crate::log_warn!(
+                    "WLS_TERM_FONT '{custom}' is not a valid TrueType/OpenType font; falling back"
+                );
+            }
+            None => {
+                crate::log_warn!(
+                    "WLS_TERM_FONT '{custom}' could not be opened; falling back"
+                );
+            }
         }
     }
 
     if let Some(cfg_path) = config_font_path {
-        return MappedFont::open(cfg_path)
-            .ok_or_else(|| format!("configured font file '{cfg_path}' could not be loaded"));
+        let mapped = MappedFont::open(cfg_path)
+            .ok_or_else(|| format!("configured font file '{cfg_path}' could not be loaded"))?;
+        if Face::parse(mapped.as_bytes(), 0).is_err() {
+            return Err(format!(
+                "configured font file '{cfg_path}' is not a valid TrueType/OpenType font"
+            ));
+        }
+        return Ok(mapped);
     }
 
     let candidates = [
@@ -897,17 +939,31 @@ fn load_primary_font(config_font_path: Option<&str>) -> Result<MappedFont, Strin
     }
 
     if let Some(fc_match) = FC_MATCH_PATHS.iter().copied().find(|p| Path::new(p).is_file()) {
-        if let Some(stdout) = run_command_bounded_stdout(
-            fc_match,
-            &["-f", "%{file}", "monospace"],
-            FC_MATCH_MAX_OUTPUT_BYTES,
-            FC_MATCH_TIMEOUT,
-        ) {
-            let path = String::from_utf8_lossy(&stdout);
-            let trimmed = path.trim();
-            if !trimmed.is_empty() {
-                if let Some(mapped) = MappedFont::open(trimmed) {
-                    return Ok(mapped);
+        for pattern in ["monospace", "monospace:scalable=true"] {
+            if let Some(stdout) = run_command_bounded_stdout(
+                fc_match,
+                &["-f", "%{file}", pattern],
+                FC_MATCH_MAX_OUTPUT_BYTES,
+                FC_MATCH_TIMEOUT,
+            ) {
+                let path = String::from_utf8_lossy(&stdout);
+                let trimmed = path.trim();
+                if !trimmed.is_empty() {
+                    match MappedFont::open(trimmed) {
+                        Some(mapped) if Face::parse(mapped.as_bytes(), 0).is_ok() => {
+                            return Ok(mapped);
+                        }
+                        Some(_) => {
+                            crate::log_warn!(
+                                "fc-match ({pattern}) returned non-TrueType/corrupt font '{trimmed}'; skipping"
+                            );
+                        }
+                        None => {
+                            crate::log_warn!(
+                                "fc-match ({pattern}) returned unreadable font '{trimmed}'; skipping"
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -925,15 +981,14 @@ fn run_command_bounded_stdout(
     max_bytes: usize,
     timeout: Duration,
 ) -> Option<Vec<u8>> {
-    let mut child = Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .env_remove("XDG_ACTIVATION_TOKEN")
         .env_remove("DESKTOP_STARTUP_ID")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .ok()?;
+        .stdout(Stdio::piped());
+    let mut child = crate::pty::spawn_command_unblocked_signals(&mut cmd).ok()?;
 
     let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill();
@@ -1516,6 +1571,22 @@ mod tests {
     }
 
     #[test]
+    fn recompute_metrics_shrinks_oversized_raster_scratch_above_64kib() {
+        let mut renderer = FontRenderer::new(15.0).expect("init font");
+
+        // Small scratch (<= 64 KiB) is preserved across metric changes.
+        renderer.raster_scratch = Vec::with_capacity(4096); // 16 KiB
+        renderer.set_scale_120(150);
+        assert!(renderer.raster_scratch.capacity() >= 4096);
+
+        // Oversized scratch (> 64 KiB) is reclaimed on recompute_metrics().
+        renderer.raster_scratch = Vec::with_capacity(32_768); // 128 KiB
+        assert!(renderer.raster_scratch.capacity() * size_of::<f32>() > 64 * 1024);
+        renderer.set_scale_120(120);
+        assert_eq!(renderer.raster_scratch.capacity(), 0);
+    }
+
+    #[test]
     fn set_base_px_returns_true_only_when_changed() {
         let mut renderer = FontRenderer::new(15.0).expect("init font");
         assert!(!renderer.set_base_px(15.0));
@@ -1529,6 +1600,30 @@ mod tests {
         assert!(renderer.set_base_px(18.0));
         assert_eq!(renderer.base_px(), 18.0);
         assert!(!renderer.set_base_px(18.0));
+    }
+
+    #[test]
+    fn corrupt_env_font_falls_back_cleanly_while_invalid_config_font_errors() {
+        let bad_path = env::temp_dir().join(format!(
+            "wls-term-corrupt-font-{}.pcf.gz",
+            std::process::id()
+        ));
+        std::fs::write(&bad_path, b"\x1f\x8bnot-a-valid-truetype-font").expect("write fake pcf.gz");
+        let bad_str = bad_path.to_string_lossy().into_owned();
+
+        // Corrupt WLS_TERM_FONT must fall back to a valid system font instead of aborting.
+        let fallback = load_primary_font_with(Some(&bad_str), None)
+            .expect("corrupt WLS_TERM_FONT must fall back cleanly");
+        assert!(Face::parse(fallback.as_bytes(), 0).is_ok());
+
+        // Explicit config `font = ...` pointing to a corrupt file must return Err (for atomic rollback).
+        let cfg_err = load_primary_font_with(None, Some(&bad_str))
+            .err()
+            .expect("corrupt config font must fail validation");
+        assert!(cfg_err.contains("not a valid TrueType/OpenType font"));
+
+        let _ = std::fs::remove_file(&bad_path);
+        assert!(MAX_OWNED_FALLBACK_BYTES >= 24 * 1024 * 1024);
     }
 
     #[test]

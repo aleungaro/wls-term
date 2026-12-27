@@ -8,14 +8,16 @@ pub mod topbar;
 
 use crate::clipboard::GridPoint;
 use crate::term::color::{
-    CURSOR_COLOR, CURSOR_COLOR_DARK, DEFAULT_BG, DEFAULT_FG, Rgb, SELECTION_BG, SELECTION_FG,
+    ACCENT_COLOR, CURSOR_COLOR, CURSOR_COLOR_DARK, DEFAULT_BG, DEFAULT_FG, Rgb, SELECTION_BG,
+    SELECTION_FG,
 };
 use crate::term::{Cell, CursorShape, DirtyState, SearchMatch, Terminal};
 
 use canvas::Canvas;
 use font::{FontRenderer, GlyphBatch, GlyphStyle};
 use topbar::{
-    CloseButtonState, TopbarParams, bell_accent_color, draw_topbar, topbar_height_phys,
+    CloseButtonState, TopbarParams, bell_accent_color, draw_search_overlay, draw_topbar,
+    search_overlay_height_phys, topbar_height_phys,
 };
 
 /// Active IME preedit text rendered inline at the cursor cell (`zwp_text_input_v3`).
@@ -35,6 +37,14 @@ pub struct DamageRect {
     pub height: i32,
 }
 
+/// Compact keyboard URL hint badge overlay (`Ctrl+Shift+O`) painted over a visible grid cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UrlHintOverlay<'a> {
+    pub label: &'a str,
+    pub screen_row: usize,
+    pub col: usize,
+}
+
 /// Frame input parameters needed to paint one Wayland buffer (full or partial dirty-row update).
 pub struct FrameParams<'a> {
     pub term: &'a Terminal,
@@ -42,6 +52,9 @@ pub struct FrameParams<'a> {
     pub topbar_cwd: Option<&'a str>,
     pub has_active_command: bool,
     pub show_topbar: bool,
+    pub theme_accent: Option<Rgb>,
+    pub theme_muted: Option<Rgb>,
+    pub theme_border: Option<Rgb>,
     pub bell_active: bool,
     pub close_button: CloseButtonState,
     pub focused: bool,
@@ -50,8 +63,10 @@ pub struct FrameParams<'a> {
     pub dirty: DirtyState,
     pub dirty_topbar: bool,
     pub hovered_url: Option<(GridPoint, GridPoint)>,
+    pub search_banner: Option<&'a str>,
     pub search_matches: &'a [SearchMatch],
     pub search_active: Option<usize>,
+    pub url_hints: &'a [UrlHintOverlay<'a>],
     pub preedit: Option<&'a PreeditState>,
 }
 
@@ -165,6 +180,9 @@ pub fn render_frame_into(
                     scroll_offset: term.display_offset,
                     scale_120,
                     default_bg,
+                    theme_accent: params.theme_accent,
+                    theme_muted: params.theme_muted,
+                    theme_border: params.theme_border,
                     bell_active: params.bell_active,
                     close_button: params.close_button,
                 },
@@ -205,6 +223,17 @@ pub fn render_frame_into(
             }
         }
 
+        if !params.url_hints.is_empty() {
+            render_url_hint_overlays(
+                canvas,
+                font,
+                &ctx,
+                grid_origin_y,
+                params.url_hints,
+                params.theme_accent,
+            );
+        }
+
         if !params.show_topbar && params.bell_active && bell_bar_h > 0 {
             canvas.fill_rect(
                 0,
@@ -213,6 +242,19 @@ pub fn render_frame_into(
                 bell_bar_h,
                 bell_accent_color(default_bg),
             );
+        }
+
+        if !params.show_topbar {
+            if let Some(banner) = params.search_banner {
+                draw_search_overlay(
+                    canvas,
+                    font,
+                    banner,
+                    scale_120,
+                    default_bg,
+                    params.theme_accent,
+                );
+            }
         }
 
         if canvas.width > 0 && canvas.height > 0 {
@@ -241,6 +283,9 @@ pub fn render_frame_into(
                     scroll_offset: term.display_offset,
                     scale_120,
                     default_bg,
+                    theme_accent: params.theme_accent,
+                    theme_muted: params.theme_muted,
+                    theme_border: params.theme_border,
                     bell_active: params.bell_active,
                     close_button: params.close_button,
                 },
@@ -331,6 +376,40 @@ pub fn render_frame_into(
             bell_bar_h,
             bell_accent_color(default_bg),
         );
+    }
+
+    if !params.url_hints.is_empty() && !out_damage.is_empty() {
+        render_url_hint_overlays(
+            canvas,
+            font,
+            &ctx,
+            grid_origin_y,
+            params.url_hints,
+            params.theme_accent,
+        );
+    }
+
+    if !params.show_topbar {
+        if let Some(banner) = params.search_banner {
+            let overlay_h = search_overlay_height_phys(scale_120).min(canvas.height);
+            let overlay_y = canvas.height.saturating_sub(overlay_h);
+            let row_overlapped = out_damage
+                .iter()
+                .any(|r| (r.y as usize).saturating_add(r.height.max(0) as usize) > overlay_y);
+            if params.dirty_topbar || row_overlapped {
+                let (oy, oh) = draw_search_overlay(
+                    canvas,
+                    font,
+                    banner,
+                    scale_120,
+                    default_bg,
+                    params.theme_accent,
+                );
+                if oh > 0 && canvas.width > 0 {
+                    push_strip(out_damage, canvas.width, oy, oy.saturating_add(oh));
+                }
+            }
+        }
     }
 }
 
@@ -768,6 +847,72 @@ fn render_row(
     }
 }
 
+/// Paints compact 1–2 char lowercase keyboard URL hint badges (`Ctrl+Shift+O`) in a cold
+/// post-pass so normal frames with `url_hints.is_empty()` incur zero overhead.
+#[cold]
+fn render_url_hint_overlays(
+    canvas: &mut Canvas<'_>,
+    font: &mut FontRenderer,
+    ctx: &RowRenderContext<'_>,
+    grid_origin_y: usize,
+    hints: &[UrlHintOverlay<'_>],
+    theme_accent: Option<Rgb>,
+) {
+    let badge_bg = theme_accent.unwrap_or_else(|| {
+        if ctx.default_bg.is_light() {
+            Rgb(0x1E, 0x66, 0xF5)
+        } else {
+            ACCENT_COLOR
+        }
+    });
+    let badge_fg = if badge_bg.is_light() {
+        DEFAULT_BG
+    } else {
+        Rgb(0xFF, 0xFF, 0xFF)
+    };
+    let mut batch = font.begin_frame();
+    for hint in hints {
+        if hint.screen_row >= ctx.term.rows || hint.col >= ctx.max_visible_cols {
+            continue;
+        }
+        let label_chars = hint.label.chars().count();
+        if label_chars == 0 {
+            continue;
+        }
+        let px = ctx.grid_origin_x + hint.col * ctx.cell_w;
+        let py = grid_origin_y + hint.screen_row * ctx.cell_h;
+        if px >= canvas.width || py >= canvas.height {
+            continue;
+        }
+        let bw = label_chars
+            .saturating_mul(ctx.cell_w)
+            .min(canvas.width.saturating_sub(px));
+        let bh = ctx.cell_h.min(canvas.height.saturating_sub(py));
+        canvas.fill_rect(px, py, bw, bh, badge_bg);
+        for (idx, ch) in hint.label.chars().enumerate() {
+            let cx = px.saturating_add(idx.saturating_mul(ctx.cell_w));
+            if cx >= canvas.width {
+                break;
+            }
+            batch.draw_grid_char_styled(
+                canvas,
+                cx,
+                py,
+                ctx.cell_w,
+                ctx.cell_h,
+                ch,
+                badge_fg,
+                Some(badge_bg),
+                GlyphStyle {
+                    bold: true,
+                    italic: false,
+                    bold_dx: ctx.bold_dx,
+                },
+            );
+        }
+    }
+}
+
 /// Renders active IME preedit text inline at the cursor position with subtle highlight + underline.
 #[cold]
 fn render_ime_preedit(
@@ -856,6 +1001,9 @@ mod tests {
             topbar_cwd: Some("~/src"),
             has_active_command: false,
             show_topbar: true,
+            theme_accent: None,
+            theme_muted: None,
+            theme_border: None,
             bell_active: false,
             close_button: CloseButtonState::Normal,
             focused: true,
@@ -864,8 +1012,10 @@ mod tests {
             dirty,
             dirty_topbar: false,
             hovered_url: None,
+            search_banner: None,
             search_matches: &[],
             search_active: None,
+            url_hints: &[],
             preedit: None,
         }
     }
@@ -1595,6 +1745,97 @@ mod tests {
             count_color_in_rect(&canvas, cell_w, 0, cell_w, 1, CURSOR_COLOR),
             cell_w,
             "IME preedit caret cell should render highlighted background"
+        );
+    }
+
+    #[test]
+    fn no_topbar_search_overlay_renders_bottom_strip_on_full_and_partial_frames() {
+        use crate::term::color::{TOPBAR_BG, TOPBAR_TEXT_ACTIVE};
+
+        let mut font = FontRenderer::new(15.0).expect("load system font");
+        let width = 360;
+        let height = 160;
+        let mut raw = vec![0u8; width * height * 4];
+        let mut canvas = Canvas::new(&mut raw, width, height);
+
+        let mut term = Terminal::new(30, 8);
+        term.cursor_visible = false;
+        feed(&mut term, b"line0\r\nline1\r\nline2\r\nneedle\r\n");
+
+        let mut params = make_params(&term, DirtyState::all());
+        params.show_topbar = false;
+        params.search_banner = Some("/ needle  [1/1]");
+        render_frame(&mut canvas, &mut font, params);
+
+        let overlay_h = search_overlay_height_phys(120);
+        let overlay_y = height - overlay_h;
+        // Top accent divider of the bottom search overlay strip.
+        assert_eq!(
+            count_color_in_rect(&canvas, 0, overlay_y, width, 1, TOPBAR_TEXT_ACTIVE),
+            width,
+            "search overlay must draw an accent top border"
+        );
+        // Strip background uses harmonized topbar bg and renders visible text pixels.
+        assert!(
+            count_color_in_rect(&canvas, 0, overlay_y + 1, width, overlay_h - 1, TOPBAR_BG) > 100
+        );
+        assert!(
+            count_non_bg_in_rect(&canvas, 0, overlay_y + 1, width, overlay_h - 1, TOPBAR_BG) > 40,
+            "search overlay must render query + match count text"
+        );
+
+        // Partial dirty-row repaint that overlaps the bottom strip must keep the overlay intact.
+        let mut dirty = DirtyState::empty();
+        dirty.mark_row(7);
+        let mut partial_params = make_params(&term, dirty);
+        partial_params.show_topbar = false;
+        partial_params.dirty_topbar = true;
+        partial_params.search_banner = Some("/ needle  [1/1]");
+        let damage = render_frame(&mut canvas, &mut font, partial_params);
+        assert!(
+            damage.iter().any(|r| r.y as usize <= overlay_y
+                && (r.y as usize + r.height as usize) >= height),
+            "partial repaint must include search overlay damage rect"
+        );
+        assert_eq!(
+            count_color_in_rect(&canvas, 0, overlay_y, width, 1, TOPBAR_TEXT_ACTIVE),
+            width
+        );
+    }
+
+    #[test]
+    fn url_hint_overlay_badges_render_high_contrast_labels() {
+        let mut font = FontRenderer::new(15.0).expect("load system font");
+        let cell_w = font.cell_width;
+        let cell_h = font.cell_height;
+        let width = cell_w * 30;
+        let height = cell_h * 4;
+        let mut raw = vec![0u8; width * height * 4];
+        let mut canvas = Canvas::new(&mut raw, width, height);
+
+        let mut term = Terminal::new(30, 4);
+        term.cursor_visible = false;
+        feed(&mut term, b"see https://example.com here");
+
+        let hints = [UrlHintOverlay {
+            label: "a",
+            screen_row: 0,
+            col: 4,
+        }];
+        let mut params = make_params(&term, DirtyState::all());
+        params.show_topbar = false;
+        params.padding_logical = 0;
+        params.url_hints = &hints;
+        render_frame(&mut canvas, &mut font, params);
+
+        // Badge cell at (row 0, col 4) must paint ACCENT_COLOR background + dark text pixels.
+        assert!(
+            count_color_in_rect(&canvas, cell_w * 4, 0, cell_w, cell_h, ACCENT_COLOR) > cell_w,
+            "URL hint badge must fill cell with accent background"
+        );
+        assert!(
+            count_color_in_rect(&canvas, cell_w * 4, 0, cell_w, cell_h, DEFAULT_BG) > 0,
+            "URL hint badge must paint legible foreground glyph pixels"
         );
     }
 }

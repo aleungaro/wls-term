@@ -326,6 +326,8 @@ pub enum KeyAction {
     ZoomFont(f32),
     ResetFont,
     ToggleSearch,
+    SpawnSibling,
+    ToggleUrlHints,
     None,
 }
 
@@ -359,12 +361,15 @@ pub fn translate_key(
         return KeyAction::None;
     }
 
-    // Built-in clipboard, search & font zoom shortcuts: Ctrl + Shift + (C / V / F / + / - / 0)
+    // Built-in clipboard, search, sibling, URL hints & font zoom shortcuts:
+    // Ctrl + Shift + (C / V / F / N / O / + / - / 0)
     if modifiers.ctrl && modifiers.shift && !modifiers.alt {
         match event.keysym {
             Keysym::C | Keysym::c => return KeyAction::Copy,
             Keysym::V | Keysym::v => return KeyAction::Paste,
             Keysym::F | Keysym::f => return KeyAction::ToggleSearch,
+            Keysym::N | Keysym::n => return KeyAction::SpawnSibling,
+            Keysym::O | Keysym::o => return KeyAction::ToggleUrlHints,
             Keysym::plus | Keysym::equal => return KeyAction::ZoomFont(1.0),
             Keysym::underscore | Keysym::minus => return KeyAction::ZoomFont(-1.0),
             Keysym::parenright | Keysym::_0 => return KeyAction::ResetFont,
@@ -1082,6 +1087,24 @@ mod tests {
         assert_ne!(
             translate_key(&key(Keysym::parenright), ctrl_alt_shift, false, false, 0, 0),
             KeyAction::ResetFont
+        );
+
+        // Ctrl+Shift+N -> SpawnSibling; Ctrl+Shift+O -> ToggleUrlHints; Alt-modified combos pass through.
+        assert_eq!(
+            translate_key(&key(Keysym::N), ctrl_shift, false, false, 0, 0),
+            KeyAction::SpawnSibling
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::O), ctrl_shift, false, false, 0, 0),
+            KeyAction::ToggleUrlHints
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::N), ctrl_alt_shift, false, false, 0, 0),
+            KeyAction::SendBytes(vec![0x1b, 0x0e])
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::O), ctrl_alt_shift, false, false, 0, 0),
+            KeyAction::SendBytes(vec![0x1b, 0x0f])
         );
     }
 

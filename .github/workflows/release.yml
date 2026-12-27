@@ -71,6 +71,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
 
       - name: Install system dependencies
         run: |
@@ -79,7 +81,8 @@ jobs:
             libxkbcommon-dev \
             fonts-dejavu-core \
             groff \
-            desktop-file-utils
+            desktop-file-utils \
+            shellcheck
 
       - name: Run verification gate
         shell: bash
@@ -101,7 +104,24 @@ jobs:
             exit 1
           fi
 
+          DIRECT_CRATES="$(awk '
+            /^\[dependencies\]/ { in_deps=1; next }
+            /^\[/ { in_deps=0 }
+            in_deps && /^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*=/ { count++ }
+            END { print count+0 }
+          ' Cargo.toml)"
+          if [[ "$DIRECT_CRATES" -ne 6 ]]; then
+            echo "Dependency ceiling violated: expected 6 direct crates in Cargo.toml, found ${DIRECT_CRATES}" >&2
+            exit 1
+          fi
+
+          if [[ ! -f extra/config.example ]]; then
+            echo "Packaging invariant violated: missing extra/config.example" >&2
+            exit 1
+          fi
+
           bash -n extra/PKGBUILD
+          shellcheck -s bash -e SC2034,SC2154 extra/PKGBUILD
 
           GROFF_WARNINGS="$(groff -man -Tutf8 -ww -z extra/wls-term.1 2>&1)"
           if [[ -n "$GROFF_WARNINGS" ]]; then
@@ -112,6 +132,8 @@ jobs:
 
           desktop-file-validate extra/wls-term.desktop
 
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo check --locked --features bench
           cargo test --locked
 
       - name: Build release binary
@@ -119,17 +141,28 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: cargo build --release --locked
 
-      - name: Verify release binary version
+      - name: Verify release binary invariants
         shell: bash
         run: |
           set -euo pipefail
           ACTUAL_VERSION="$(./target/release/wls-term --version)"
+          SHORT_VERSION="$(./target/release/wls-term -v)"
           EXPECTED_VERSION="wls-term ${CARGO_VERSION}"
-          if [[ "$ACTUAL_VERSION" != "$EXPECTED_VERSION" ]]; then
-            echo "Binary version mismatch: got '${ACTUAL_VERSION}', expected '${EXPECTED_VERSION}'" >&2
+          if [[ "$ACTUAL_VERSION" != "$EXPECTED_VERSION" || "$SHORT_VERSION" != "$EXPECTED_VERSION" ]]; then
+            echo "Binary version mismatch: --version='${ACTUAL_VERSION}', -v='${SHORT_VERSION}', expected '${EXPECTED_VERSION}'" >&2
             exit 1
           fi
-          echo "Verified: ${ACTUAL_VERSION}"
+
+          ./target/release/wls-term --check-config -c extra/config.example
+
+          NEEDED_COUNT="$(readelf -d target/release/wls-term | grep -c '(NEEDED)')"
+          if [[ "$NEEDED_COUNT" -gt 3 ]]; then
+            echo "Dynamic library ceiling violated: expected <= 3 DT_NEEDED entries, found ${NEEDED_COUNT}" >&2
+            readelf -d target/release/wls-term | grep '(NEEDED)' >&2
+            exit 1
+          fi
+
+          echo "Verified: ${ACTUAL_VERSION} (DT_NEEDED=${NEEDED_COUNT})"
 
       - name: Package release artifacts
         shell: bash
@@ -149,6 +182,7 @@ jobs:
           install -Dm644 extra/wls-term.desktop "${STAGE_DIR}/extra/wls-term.desktop"
           install -Dm644 extra/wls-term.svg "${STAGE_DIR}/extra/wls-term.svg"
           install -Dm644 extra/wls-term.1 "${STAGE_DIR}/extra/wls-term.1"
+          install -Dm644 extra/config.example "${STAGE_DIR}/extra/config.example"
           install -Dm644 LICENSE "${STAGE_DIR}/LICENSE"
           install -Dm644 README.md "${STAGE_DIR}/README.md"
 
@@ -158,7 +192,8 @@ jobs:
             cd dist
             SRC_SHA256="$(curl -fsSL "https://github.com/${{ github.repository }}/archive/refs/tags/${TAG}.tar.gz" | sha256sum | awk '{print $1}')"
             sed "s/^sha256sums=('SKIP')/sha256sums=('${SRC_SHA256}')/" ../extra/PKGBUILD > PKGBUILD
-            sha256sum "${BIN_ARTIFACT}" "${TAR_ARTIFACT}" PKGBUILD > SHA256SUMS.txt
+            sed "s/^\([[:space:]]*sha256sums = \)SKIP/\1${SRC_SHA256}/" ../extra/.SRCINFO > .SRCINFO
+            sha256sum "${BIN_ARTIFACT}" "${TAR_ARTIFACT}" PKGBUILD .SRCINFO > SHA256SUMS.txt
           )
 
           ls -lh dist/
@@ -177,4 +212,5 @@ jobs:
             "dist/wls-term-${TAG}-linux-x86_64" \
             "dist/wls-term-${TAG}-linux-x86_64.tar.gz" \
             "dist/PKGBUILD" \
+            "dist/.SRCINFO" \
             "dist/SHA256SUMS.txt"
