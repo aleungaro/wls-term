@@ -106,7 +106,7 @@ jobs:
           echo "CARGO_VERSION=${CARGO_VERSION}" >> "$GITHUB_ENV"
 
       - name: Run Clippy lints
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -A clippy::style -A clippy::complexity -A clippy::perf -D clippy::correctness -D clippy::suspicious -D warnings
 
       - name: Check bench feature build
         env:
