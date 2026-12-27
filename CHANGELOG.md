@@ -2,6 +2,12 @@
 
 Notable highlights for each release of **wls-term** (formerly `niri-term`).
 
+## v1.17.2 (2026-12-27)
+- **Zero-Overhead Grapheme Flag Optimization (`CELL_HAS_GRAPHEME`):**
+  - Claimed unused bit 12 (`CELL_HAS_GRAPHEME: u16 = 1 << 12`, `0 B` added to `Cell` or `Terminal`) and folded grapheme overwrite cleanup into the existing wide-cell bitmask check in `print_ascii_fast`, `record_hyperlink_ascii_fast`, `print_with_width`, `clear_wide_overlap_at_cold`, `widen_last_grapheme`, `narrow_last_grapheme`, and `selected_text`, eliminating 100% of spurious `BTreeMap::remove` lookups on non-grapheme cells.
+  - Added an `O(N)` `BTreeMap::clear()` fast path in `GraphemeOverflowStore::clear_rows` (eliminating `Vec` allocation and per-key tree rebalancing on full-screen `CSI 2 J` redraws) and replaced `get` + `insert` with in-place `get_mut` in `GraphemeOverflowStore::append_codepoint`.
+  - Updated `BENCHMARKS.md` and `README.md` with `v1.17.2` locked `2.60 GHz` benchmark progression.
+
 ## v1.17.1 (2026-12-26)
 - **Security, Protocol & Performance Hardening:**
   - Replaced `GraphemeOverflowStore`'s `HashMap` full-scan operations with an ordered `BTreeMap<(u64, u16), Box<str>>` with `O(log N)` front eviction, range-scoped `clear_range`/`clear_rows`/`shift_scroll_up`/`shift_scroll_down`, and `grid_op_budget` accounting to eliminate CPU-amplification DoS.

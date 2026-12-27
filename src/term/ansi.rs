@@ -9,10 +9,10 @@ use super::unicode::{
     is_zwj_joinable,
 };
 use super::{
-    CELL_BOLD, CELL_DEFAULT_BG, CELL_DEFAULT_FG, CELL_DIM, CELL_HIDDEN, CELL_ITALIC,
-    CELL_STRIKETHROUGH, CELL_UNDERCURL, CELL_UNDERLINE, CELL_WIDE, CELL_WIDE_SPACER, CELL_WRAP,
-    Cell, Charset, CursorShape, GraphemeState, KITTY_KBD_STACK_CAP, MouseMode, Pen, SavedCursor,
-    Terminal,
+    CELL_BOLD, CELL_DEFAULT_BG, CELL_DEFAULT_FG, CELL_DIM, CELL_HAS_GRAPHEME, CELL_HIDDEN,
+    CELL_ITALIC, CELL_STRIKETHROUGH, CELL_UNDERCURL, CELL_UNDERLINE, CELL_WIDE, CELL_WIDE_SPACER,
+    CELL_WRAP, Cell, Charset, CursorShape, GraphemeState, KITTY_KBD_STACK_CAP, MouseMode, Pen,
+    SavedCursor, Terminal,
 };
 
 /// Caps queued terminal status replies per read batch to prevent echo-amplification DoS.
@@ -571,8 +571,10 @@ impl Terminal {
                 self.cursor_x = saved_x;
             }
             self.clear_wide_overlap_at(prev_row, prev_col + 1);
-            let spacer_flags = (lead_cell.flags & !(CELL_WIDE | CELL_WRAP)) | CELL_WIDE_SPACER;
+            let spacer_flags =
+                (lead_cell.flags & !(CELL_WIDE | CELL_WRAP | CELL_HAS_GRAPHEME)) | CELL_WIDE_SPACER;
             let row = self.row_cells_mut(prev_row);
+            let spacer_had_grapheme = row[prev_col + 1].has_grapheme();
             row[prev_col].flags |= CELL_WIDE;
             row[prev_col + 1] = Cell {
                 ch: ' ',
@@ -590,7 +592,7 @@ impl Terminal {
             } else if self.hyperlink_max_cell_key > Self::pack_cell_key(prev_mono, prev_col + 1) {
                 self.clear_hyperlink_range_budgeted(prev_mono, prev_col + 1, prev_col + 1);
             }
-            if self.grapheme_store.is_some() {
+            if spacer_had_grapheme {
                 self.clear_grapheme_cell_cold(prev_row, prev_col + 1);
             }
             self.mark_live_row_dirty(prev_row);
@@ -627,9 +629,17 @@ impl Terminal {
             }
             self.clear_wide_overlap_at(next_row, 0);
             self.clear_wide_overlap_at(next_row, 1);
-            let lead_flags = (lead_cell.flags & !(CELL_WIDE_SPACER | CELL_WRAP)) | CELL_WIDE;
-            let spacer_flags = (lead_cell.flags & !(CELL_WIDE | CELL_WRAP)) | CELL_WIDE_SPACER;
+            let lead_flags = (lead_cell.flags & !(CELL_WIDE_SPACER | CELL_WRAP))
+                | CELL_WIDE
+                | if moved_cluster.is_some() {
+                    CELL_HAS_GRAPHEME
+                } else {
+                    0
+                };
+            let spacer_flags =
+                (lead_cell.flags & !(CELL_WIDE | CELL_WRAP | CELL_HAS_GRAPHEME)) | CELL_WIDE_SPACER;
             let row = self.row_cells_mut(next_row);
+            let next_had_grapheme = row[0].has_grapheme() || row[1].has_grapheme();
             row[0] = Cell {
                 ch: lead_cell.ch,
                 fg: lead_cell.fg,
@@ -644,7 +654,7 @@ impl Terminal {
             };
             let next_abs = self.scrollback.len() + next_row;
             let next_mono = self.abs_to_mono_row(next_abs);
-            if self.grapheme_store.is_some() {
+            if next_had_grapheme {
                 self.clear_grapheme_range_live(next_row, 0, 1);
             }
             if let Some(cluster) = moved_cluster {
@@ -699,14 +709,15 @@ impl Terminal {
         }
         self.clean_reset = false;
         let blank = self.blank_cell();
-        let cleared_spacer = {
+        let (cleared_spacer, spacer_had_grapheme) = {
             let row = self.row_cells_mut(prev_row);
             row[prev_col].flags &= !CELL_WIDE;
             if prev_col + 1 < row.len() && row[prev_col + 1].is_wide_spacer() {
+                let had_grapheme = row[prev_col + 1].has_grapheme();
                 row[prev_col + 1] = blank;
-                true
+                (true, had_grapheme)
             } else {
-                false
+                (false, false)
             }
         };
         if cleared_spacer && self.hyperlink_max_cell_key != 0 {
@@ -715,7 +726,7 @@ impl Terminal {
                 self.clear_hyperlink_range_budgeted(prev_mono, prev_col + 1, prev_col + 1);
             }
         }
-        if cleared_spacer && self.grapheme_store.is_some() {
+        if spacer_had_grapheme {
             self.clear_grapheme_cell_cold(prev_row, prev_col + 1);
         }
         self.cursor_x = (prev_col + 1).min(self.cols - 1);
@@ -760,8 +771,13 @@ impl Terminal {
         if let Some(cell) = self.cells.get_mut(idx) {
             let old_flags = cell.flags;
             *cell = c;
-            if (old_flags & (CELL_WIDE | CELL_WIDE_SPACER)) != 0 {
-                self.clear_wide_overlap_at_cold(cy, row_off, cx, old_flags);
+            if (old_flags & (CELL_WIDE | CELL_WIDE_SPACER | CELL_HAS_GRAPHEME)) != 0 {
+                if (old_flags & (CELL_WIDE | CELL_WIDE_SPACER)) != 0 {
+                    self.clear_wide_overlap_at_cold(cy, row_off, cx, old_flags);
+                }
+                if (old_flags & CELL_HAS_GRAPHEME) != 0 {
+                    self.clear_grapheme_cell_cold(cy, cx);
+                }
             }
         }
         if self.hyperlink_max_cell_key != 0 {
@@ -770,9 +786,6 @@ impl Terminal {
             if self.hyperlink_max_cell_key > cell_key {
                 self.clear_hyperlink_cell_cold(mono_row, cx);
             }
-        }
-        if self.grapheme_store.is_some() {
-            self.clear_grapheme_cell_cold(cy, cx);
         }
         self.mark_live_row_dirty(cy);
 
@@ -816,8 +829,13 @@ impl Terminal {
         if let Some(cell) = self.cells.get_mut(idx) {
             let old_flags = cell.flags;
             *cell = c;
-            if (old_flags & (CELL_WIDE | CELL_WIDE_SPACER)) != 0 {
-                self.clear_wide_overlap_at_cold(cy, row_off, cx, old_flags);
+            if (old_flags & (CELL_WIDE | CELL_WIDE_SPACER | CELL_HAS_GRAPHEME)) != 0 {
+                if (old_flags & (CELL_WIDE | CELL_WIDE_SPACER)) != 0 {
+                    self.clear_wide_overlap_at_cold(cy, row_off, cx, old_flags);
+                }
+                if (old_flags & CELL_HAS_GRAPHEME) != 0 {
+                    self.clear_grapheme_cell_cold(cy, cx);
+                }
             }
         }
 
@@ -842,9 +860,6 @@ impl Terminal {
             self.hyperlink_max_cell_key = (mono_row << 16).saturating_add((cx_u16 as u64) + 1);
         } else {
             self.record_hyperlink_span_mono(mono_row, cx, cx, id);
-        }
-        if self.grapheme_store.is_some() {
-            self.clear_grapheme_cell_cold(cy, cx);
         }
 
         self.mark_live_row_dirty(cy);
@@ -1015,7 +1030,9 @@ impl Terminal {
                 self.clear_wide_overlap_at(wrap_y, last_col);
                 let (fg, bg, base_flags) = self.effective_colors();
                 let idx = self.phys_row_offset(wrap_y) + last_col;
+                let mut wrap_had_grapheme = false;
                 if let Some(cell) = self.cells.get_mut(idx) {
+                    wrap_had_grapheme = cell.has_grapheme();
                     *cell = Cell {
                         ch: ' ',
                         fg,
@@ -1031,7 +1048,7 @@ impl Terminal {
                         self.clear_hyperlink_range_budgeted(wrap_mono, last_col, last_col);
                     }
                 }
-                if self.grapheme_store.is_some() {
+                if wrap_had_grapheme {
                     self.clear_grapheme_cell_cold(wrap_y, last_col);
                 }
                 self.mark_live_row_dirty(wrap_y);
@@ -1050,12 +1067,14 @@ impl Terminal {
         let cx = self.cursor_x;
         let cy = self.cursor_y;
         let actual_width: u8;
+        let mut had_grapheme = false;
 
         if width == 2 && cx + 1 < self.cols {
             self.clear_wide_overlap_at(cy, cx);
             self.clear_wide_overlap_at(cy, cx + 1);
             let row_off = self.phys_row_offset(cy);
             if let Some(cell) = self.cells.get_mut(row_off + cx) {
+                had_grapheme |= cell.has_grapheme();
                 *cell = Cell {
                     ch,
                     fg,
@@ -1064,6 +1083,7 @@ impl Terminal {
                 };
             }
             if let Some(spacer) = self.cells.get_mut(row_off + cx + 1) {
+                had_grapheme |= spacer.has_grapheme();
                 *spacer = Cell {
                     ch: ' ',
                     fg,
@@ -1086,6 +1106,7 @@ impl Terminal {
             self.clear_wide_overlap_at(cy, cx);
             let idx = self.phys_row_offset(cy) + cx;
             if let Some(cell) = self.cells.get_mut(idx) {
+                had_grapheme = cell.has_grapheme();
                 *cell = Cell {
                     ch,
                     fg,
@@ -1104,7 +1125,7 @@ impl Terminal {
         }
 
         let span_end = cx + (actual_width as usize) - 1;
-        if self.grapheme_store.is_some() {
+        if had_grapheme {
             self.clear_grapheme_range_live(cy, cx, span_end);
         }
         if let Some(id) = self.active_hyperlink {

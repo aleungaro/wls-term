@@ -109,6 +109,7 @@ pub const CELL_WIDE_SPACER: u16 = 1 << 8;
 pub const CELL_WRAP: u16 = 1 << 9;
 pub const CELL_DEFAULT_FG: u16 = 1 << 10;
 pub const CELL_DEFAULT_BG: u16 = 1 << 11;
+pub const CELL_HAS_GRAPHEME: u16 = 1 << 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cell {
@@ -176,6 +177,11 @@ impl Cell {
     #[inline]
     pub const fn is_wrapped(self) -> bool {
         (self.flags & CELL_WRAP) != 0
+    }
+
+    #[inline]
+    pub const fn has_grapheme(self) -> bool {
+        (self.flags & CELL_HAS_GRAPHEME) != 0
     }
 }
 
@@ -1170,7 +1176,7 @@ impl Terminal {
         old_flags: u16,
     ) {
         let blank = self.blank_cell();
-        let cleared_col = {
+        let cleared_partner = {
             let Some(row_slice) = self.cells.get_mut(row_off..row_off + self.cols) else {
                 return;
             };
@@ -1178,26 +1184,28 @@ impl Terminal {
                 && col + 1 < row_slice.len()
                 && row_slice[col + 1].is_wide_spacer()
             {
+                let had_grapheme = row_slice[col + 1].has_grapheme();
                 row_slice[col + 1] = blank;
-                Some(col + 1)
+                Some((col + 1, had_grapheme))
             } else if (old_flags & CELL_WIDE_SPACER) != 0
                 && col > 0
                 && row_slice[col - 1].is_wide()
             {
+                let had_grapheme = row_slice[col - 1].has_grapheme();
                 row_slice[col - 1] = blank;
-                Some(col - 1)
+                Some((col - 1, had_grapheme))
             } else {
                 None
             }
         };
-        if let Some(partner_col) = cleared_col {
+        if let Some((partner_col, partner_had_grapheme)) = cleared_partner {
             if self.hyperlink_max_cell_key != 0 {
                 let mono_row = self.abs_to_mono_row(self.scrollback.len() + live_row);
                 if self.hyperlink_max_cell_key > Self::pack_cell_key(mono_row, partner_col) {
                     self.clear_hyperlink_range_budgeted(mono_row, partner_col, partner_col);
                 }
             }
-            if self.grapheme_store.is_some() {
+            if partner_had_grapheme {
                 self.clear_grapheme_cell_cold(live_row, partner_col);
             }
         }
@@ -1276,6 +1284,7 @@ impl Terminal {
             new_cells[dst..dst + copy_cols].copy_from_slice(&src_row[..copy_cols]);
             // Avoid leaving an orphaned wide lead cell at the clipped right edge.
             if copy_cols < old_cols && copy_cols > 0 && new_cells[dst + copy_cols - 1].is_wide() {
+                let had_grapheme = new_cells[dst + copy_cols - 1].has_grapheme();
                 new_cells[dst + copy_cols - 1] = empty;
                 let mono_row = self.abs_to_mono_row(hist_len + r);
                 if self.hyperlink_max_cell_key != 0
@@ -1283,8 +1292,10 @@ impl Terminal {
                 {
                     self.clear_hyperlink_range_mono(mono_row, copy_cols - 1, copy_cols - 1);
                 }
-                if let Some(ref mut gstore) = self.grapheme_store {
-                    gstore.clear_cell(mono_row, copy_cols - 1);
+                if had_grapheme {
+                    if let Some(ref mut gstore) = self.grapheme_store {
+                        gstore.clear_cell(mono_row, copy_cols - 1);
+                    }
                 }
             }
         }
@@ -1328,6 +1339,7 @@ impl Terminal {
                         && saved_copy_cols > 0
                         && resized[dst + saved_copy_cols - 1].is_wide()
                     {
+                        let had_grapheme = resized[dst + saved_copy_cols - 1].has_grapheme();
                         resized[dst + saved_copy_cols - 1] = empty;
                         let mono_row = mono_live_start.saturating_add(r as u64);
                         if let Some(ref mut store) = saved.hyperlink_store {
@@ -1339,8 +1351,10 @@ impl Terminal {
                                 None,
                             );
                         }
-                        if let Some(ref mut gstore) = saved.grapheme_store {
-                            gstore.clear_cell(mono_row, saved_copy_cols - 1);
+                        if had_grapheme {
+                            if let Some(ref mut gstore) = saved.grapheme_store {
+                                gstore.clear_cell(mono_row, saved_copy_cols - 1);
+                            }
                         }
                     }
                 }
@@ -1496,7 +1510,7 @@ impl Terminal {
 
                 for &cell in &src[..take_len] {
                     let mut c = cell;
-                    c.flags &= !CELL_WRAP;
+                    c.flags &= !(CELL_WRAP | CELL_HAS_GRAPHEME);
                     logical.push(c);
                 }
             }

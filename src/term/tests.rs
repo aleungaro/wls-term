@@ -3423,3 +3423,78 @@ fn kmp_search_handles_repetitive_patterns_accurately() {
     assert_eq!(matches[1].start_col, 12);
     assert_eq!(matches[1].end_col, 16);
 }
+
+#[test]
+fn cell_has_grapheme_flag_invariants() {
+    assert_eq!(size_of::<Cell>(), 12);
+    assert!(size_of::<Terminal>() <= 680);
+
+    let mut term = Terminal::with_config(10, 4, DEFAULT_FG, DEFAULT_BG, 4);
+    let mut parser = vte::Parser::new();
+
+    // Multi-codepoint clusters set CELL_HAS_GRAPHEME on lead cell only (never on ASCII or wide spacer).
+    parser.advance(&mut term, "ae\u{0301}\u{1F468}\u{200D}\u{1F4BB}z".as_bytes());
+    let r0 = term.row_cells(0);
+    assert!(!r0[0].has_grapheme(), "plain ASCII must not set CELL_HAS_GRAPHEME");
+    assert!(r0[1].has_grapheme(), "combining cluster must set CELL_HAS_GRAPHEME");
+    assert!(r0[2].has_grapheme(), "ZWJ wide lead must set CELL_HAS_GRAPHEME");
+    assert!(!r0[3].has_grapheme(), "ZWJ wide spacer must not set CELL_HAS_GRAPHEME");
+    assert!(!r0[4].has_grapheme(), "trailing ASCII must not set CELL_HAS_GRAPHEME");
+
+    // 1. Overwriting lead via print_ascii_fast clears flag & overflow entry.
+    parser.advance(&mut term, b"\x1b[1;2HX");
+    assert!(!term.row_cells(0)[1].has_grapheme());
+    assert_eq!(term.cell_grapheme(0, 1), None);
+
+    // 2. Overwriting wide spacer half of ZWJ emoji clears lead's overflow entry via clear_wide_overlap_at_cold.
+    parser.advance(&mut term, b"\x1b[1;4HY");
+    assert!(!term.row_cells(0)[2].has_grapheme());
+    assert_eq!(term.cell_grapheme(0, 2), None);
+
+    // 3. Overwriting grapheme via OSC 8 record_hyperlink_ascii_fast clears overflow entry.
+    parser.advance(&mut term, "\x1b[2;1He\u{0301}".as_bytes());
+    assert!(term.row_cells(1)[0].has_grapheme());
+    assert_eq!(term.cell_grapheme(1, 0), Some("e\u{0301}"));
+    parser.advance(
+        &mut term,
+        b"\x1b[2;1H\x1b]8;;https://example.org\x07L\x1b]8;;\x07",
+    );
+    assert!(!term.row_cells(1)[0].has_grapheme());
+    assert_eq!(term.cell_grapheme(1, 0), None);
+
+    // 4. Overwriting grapheme via print_with_width (non-ASCII boxdraw & wide CJK) clears overflow entry.
+    parser.advance(&mut term, "\x1b[2;3Ha\u{0308}b\u{0301}".as_bytes());
+    assert!(term.row_cells(1)[2].has_grapheme());
+    assert!(term.row_cells(1)[3].has_grapheme());
+    parser.advance(&mut term, "\x1b[2;3H\u{4E2D}".as_bytes()); // wide CJK spanning cols 2..=3
+    assert!(!term.row_cells(1)[2].has_grapheme());
+    assert!(!term.row_cells(1)[3].has_grapheme());
+    assert_eq!(term.cell_grapheme(1, 2), None);
+    assert_eq!(term.cell_grapheme(1, 3), None);
+
+    // 5. Widening at right margin wraps cluster + CELL_HAS_GRAPHEME onto (next_row, 0) and not spacer (next_row, 1).
+    parser.advance(&mut term, "\x1b[3;10H\u{26A0}\u{FE0F}".as_bytes());
+    assert!(!term.row_cells(2)[9].has_grapheme());
+    assert!(term.row_cells(3)[0].has_grapheme());
+    assert!(!term.row_cells(3)[1].has_grapheme());
+    assert_eq!(term.cell_grapheme(3, 0), Some("\u{26A0}\u{FE0F}"));
+
+    // 6. Resize reflow clears live-grid grapheme store AND strips CELL_HAS_GRAPHEME.
+    term.resize(8, 4);
+    for r in 0..term.rows {
+        for c in 0..term.cols {
+            assert!(!term.row_cells(r)[c].has_grapheme());
+        }
+    }
+
+    // 7. Alt-screen CSI 2 J takes BTreeMap::clear() fast path and empties store cleanly.
+    parser.advance(&mut term, "\x1b[?1049h\x1b[1;1H\u{1F468}\u{200D}\u{1F4BB}".as_bytes());
+    assert_eq!(term.cell_grapheme(0, 0), Some("\u{1F468}\u{200D}\u{1F4BB}"));
+    parser.advance(&mut term, b"\x1b[2J");
+    assert!(
+        term.grapheme_store
+            .as_deref()
+            .is_some_and(|s| s.entries.is_empty()),
+        "CSI 2 J on alt-screen must clear all grapheme entries"
+    );
+}

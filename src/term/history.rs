@@ -5,10 +5,10 @@ use crate::clipboard::{GridPoint, MAX_PASTE_BYTES, Selection, word_bounds_at};
 use crate::url::{DetectedUrl, detect_url_in_line, validate_http_url};
 
 use super::{
-    CELL_STRIKETHROUGH, CELL_UNDERCURL, CELL_UNDERLINE, CELL_WIDE_SPACER, CELL_WRAP, Cell,
-    GraphemeOverflowStore, HyperlinkSpan, HyperlinkStore, MAX_GRAPHEME_CLUSTER_BYTES,
-    MAX_GRAPHEME_ENTRIES, MAX_HYPERLINK_SPANS, MAX_HYPERLINKS, MAX_SCROLLBACK_CELLS, SearchMatch,
-    Terminal,
+    CELL_HAS_GRAPHEME, CELL_STRIKETHROUGH, CELL_UNDERCURL, CELL_UNDERLINE, CELL_WIDE_SPACER,
+    CELL_WRAP, Cell, GraphemeOverflowStore, HyperlinkSpan, HyperlinkStore,
+    MAX_GRAPHEME_CLUSTER_BYTES, MAX_GRAPHEME_ENTRIES, MAX_HYPERLINK_SPANS, MAX_HYPERLINKS,
+    MAX_SCROLLBACK_CELLS, SearchMatch, Terminal,
 };
 
 /// Maximum soft-wrapped rows traversed in each direction during plain-text/OSC 8 URL lookup.
@@ -359,12 +359,14 @@ impl Terminal {
                         if cell.is_wide_spacer() {
                             continue;
                         }
-                        let col = c0 + offset;
-                        if let Some(cluster) = gstore.get(mono_row, col) {
-                            buf.push_str(cluster);
-                        } else {
-                            buf.push(cell.ch);
+                        if cell.has_grapheme() {
+                            let col = c0 + offset;
+                            if let Some(cluster) = gstore.get(mono_row, col) {
+                                buf.push_str(cluster);
+                                continue;
+                            }
                         }
+                        buf.push(cell.ch);
                     }
                     buf
                 } else {
@@ -769,6 +771,10 @@ impl Terminal {
             return;
         }
         let base = self.grapheme.base;
+        let idx = self.phys_row_offset(row) + col;
+        if let Some(cell) = self.cells.get_mut(idx) {
+            cell.flags |= CELL_HAS_GRAPHEME;
+        }
         let mono_row = self.abs_to_mono_row(self.scrollback.len() + row);
         let store = self
             .grapheme_store
@@ -1990,14 +1996,14 @@ impl GraphemeOverflowStore {
                 return;
             }
         }
-        if let Some(existing) = self.entries.get(&key) {
+        if let Some(existing) = self.entries.get_mut(&key) {
             if existing.len().saturating_add(extra.len_utf8()) > MAX_GRAPHEME_CLUSTER_BYTES {
                 return;
             }
             let mut next = String::with_capacity(existing.len() + extra.len_utf8());
             next.push_str(existing);
             next.push(extra);
-            self.entries.insert(key, next.into_boxed_str());
+            *existing = next.into_boxed_str();
         } else {
             let len = base.len_utf8() + extra.len_utf8();
             if len > MAX_GRAPHEME_CLUSTER_BYTES {
@@ -2064,16 +2070,19 @@ impl GraphemeOverflowStore {
         if self.entries.is_empty() || mono_start > mono_end {
             return 0;
         }
-        if self
-            .entries
-            .last_key_value()
-            .is_none_or(|(&(r, _), _)| r < mono_start)
-            || self
-                .entries
-                .first_key_value()
-                .is_none_or(|(&(r, _), _)| r > mono_end)
-        {
+        let Some((&(first_r, _), _)) = self.entries.first_key_value() else {
             return 0;
+        };
+        let Some((&(last_r, _), _)) = self.entries.last_key_value() else {
+            return 0;
+        };
+        if last_r < mono_start || first_r > mono_end {
+            return 0;
+        }
+        if first_r >= mono_start && last_r <= mono_end {
+            let count = self.entries.len();
+            self.entries.clear();
+            return count;
         }
         let keys: Vec<(u64, u16)> = self
             .entries
