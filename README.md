@@ -12,7 +12,7 @@
 - **Full TUI & Unicode 16.0 Compliance:** `xterm-256color` VT parity, pure-Rust Unicode 16.0 grapheme widths with lazy sparse multi-codepoint grapheme cluster preservation for selection copy, lazy multi-font fallback chain (monospace, symbols, CJK), Kitty keyboard protocol, `modifyOtherKeys`, SGR mouse reporting, synchronized output (`?2026`), `OSC 7` working directory reporting, `CELL_WRAP`-aware resize reflow, and pixel-exact box/block/braille drawing.
 - **Clipboard, Selection, Search & Clickable URLs:** Drag, double-click word, and triple-click logical-line selection with primary selection + clipboard, Wayland drag-and-drop file path pasting (`text/uri-list`), incremental scrollback search (`Ctrl+Shift+F`), `OSC 8` hyperlinks and plain-text `http(s)://` `Ctrl+Click` launching via `xdg-open`, opt-in write-only `OSC 52`, and `SIGUSR1` live config reload.
 - **Minimal Toggleable Top Bar:** Optional 28 px light/dark-harmonized header showing live CWD, active command, scrollback offset, visual `BEL`, close button (`×`), and Wayland headerbar drag/maximize/menu controls.
-- **Lightweight & Quiet:** `1.53 MiB` release binary, `~1.4 MiB` PSS, `0.0` idle wakeups/sec, 1 OS thread, 3 dynamic libs (`libxkbcommon`, `libgcc_s`, `libc`).
+- **Lightweight & Quiet:** `1.53 MiB` release binary, `~1.6 MiB` host PSS (`288 KiB` private RAM), `0.0` idle wakeups/sec, 1 OS thread, 3 dynamic libs (`libxkbcommon`, `libgcc_s`, `libc`).
 - **Security Hardened:** `#![deny(unsafe_code)]` outside `src/pty.rs` and `src/render/font_mmap.rs`, isolated PTY child FDs, bounded parsers/pools/pipes, strict URL & `OSC 52` validation, and Bidi/control sanitization.
 
 ## Install
@@ -112,16 +112,16 @@ Set `WLS_TERM_FONT=/path/to/font.ttf` to override the primary monospace font via
 
 ## Footprint at a Glance
 
-Measured on Linux `x86_64` (`Intel Core i7-9750H`, standalone `--release` LTO build — see [BENCHMARKS.md](BENCHMARKS.md) for full details and methodology):
+Measured on Linux `x86_64` (`Intel Core i7-9750H`, locked `2.60 GHz` / `no_turbo=1`, standalone `--release` fat-LTO build — see [BENCHMARKS.md](BENCHMARKS.md) for the full `v1.9.1 → v1.17.1` progression and methodology):
 
 | Metric | Value |
 | :--- | :--- |
-| **Release Binary** | `1.39 MiB` (`3` dynamic libs, `1` OS thread) |
-| **Cold Startup** | `1.05 ms` exec / `0.19 ms` font init / `6.0 µs` grid init |
+| **Release Binary** | `1.53 MiB` (`3` dynamic libs, `6` direct / `54` total crates, `1` OS thread) |
+| **Cold Startup** | `2.98 ms` exec / `~0.40 ms` `mmap` font init / `27.8 µs` grid init |
 | **Idle CPU & Wakeups** | `0.0%` CPU / `0.0` wakeups/sec |
-| **Fresh `120×40` Memory** | `~1.4 MiB` PSS (`~268 KiB` `Pss_Anon` with `mmap` font) |
-| **Render Latency** | `0.28 ms` (`820×540` full) / `11.1 µs` (`1080p` 1-row repaint) |
-| **VTE Throughput** | `91.8–115.4 MB/s` (`75.8–82.8 MB/s` `OSC 8` streams) |
+| **Fresh `120×40` Memory** | `288 KiB` normalized private RAM (`~1.6 MiB` host PSS with `mmap` font; `88.1%` `CSI 3 J` reclamation) |
+| **Render Latency** | `0.49 ms` (`820×540` full) / `2.52 ms` (`1080p` dense bold) / `46.4 µs` (`1080p` 1-row) / `145.0 µs` (`4K 2×` 1-row) |
+| **VTE Throughput** | `64.2–64.7 MB/s` ASCII & SGR (`40.2–40.5 cycles/byte` @ `2.60 GHz`) / `42.9–48.2 MB/s` `OSC 8` |
 
 ## License
 
