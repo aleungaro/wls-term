@@ -5,7 +5,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use crate::term::color::{DEFAULT_BG, DEFAULT_FG, Rgb, ansi_256_to_rgb};
+use crate::term::color::{ANSI_16, ANSI_16_LIGHT, DEFAULT_BG, DEFAULT_FG, Rgb};
 
 pub const DEFAULT_SCROLLBACK_LINES: usize = 3_000;
 pub const MAX_SCROLLBACK_LINES: usize = 100_000;
@@ -121,6 +121,7 @@ impl CliOverrides {
         if let Some(cursor_color) = self.cursor_color {
             cfg.cursor_color = Some(cursor_color);
         }
+        cfg.apply_adaptive_palette();
     }
 }
 
@@ -133,6 +134,7 @@ pub struct AppConfig {
     pub theme_muted: Option<Rgb>,
     pub theme_border: Option<Rgb>,
     pub palette: [Rgb; 16],
+    pub explicit_palette_mask: u16,
     pub cursor_color: Option<Rgb>,
     pub cursor_style: CursorStyle,
     pub topbar: TopbarMode,
@@ -148,6 +150,28 @@ pub struct AppConfig {
     pub config_path: Option<PathBuf>,
 }
 
+impl AppConfig {
+    /// Adapts unconfigured ANSI palette slots (`0..16`) to a high-contrast light or dark
+    /// palette based on `self.background.is_light()`, preserving any explicitly configured
+    /// `color0..color15` overrides.
+    pub fn apply_adaptive_palette(&mut self) {
+        let defaults = if self.background.is_light() {
+            &ANSI_16_LIGHT
+        } else {
+            &ANSI_16
+        };
+        if self.explicit_palette_mask == 0 {
+            self.palette = *defaults;
+        } else {
+            for (idx, slot) in self.palette.iter_mut().enumerate() {
+                if (self.explicit_palette_mask & (1u16 << idx)) == 0 {
+                    *slot = defaults[idx];
+                }
+            }
+        }
+    }
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -156,7 +180,8 @@ impl Default for AppConfig {
             theme_accent: None,
             theme_muted: None,
             theme_border: None,
-            palette: std::array::from_fn(|i| ansi_256_to_rgb(i as u8)),
+            palette: ANSI_16,
+            explicit_palette_mask: 0,
             cursor_color: None,
             cursor_style: CursorStyle::default(),
             topbar: TopbarMode::default(),
@@ -174,25 +199,26 @@ impl Default for AppConfig {
     }
 }
 
-fn default_config_candidates_from(xdg: Option<&str>, home: Option<&str>) -> Option<[PathBuf; 2]> {
-    let base_dir = if let Some(xdg) = xdg {
+fn xdg_config_base_from(xdg: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+    if let Some(xdg) = xdg {
         let trimmed = xdg.trim();
         if !trimmed.is_empty() && Path::new(trimmed).is_absolute() {
-            PathBuf::from(trimmed).join("wls-term")
-        } else {
-            let home = home?;
-            if home.trim().is_empty() {
-                return None;
-            }
-            PathBuf::from(home).join(".config").join("wls-term")
+            return Some(PathBuf::from(trimmed));
         }
-    } else {
-        let home = home?;
-        if home.trim().is_empty() {
-            return None;
-        }
-        PathBuf::from(home).join(".config").join("wls-term")
-    };
+    }
+    let home = home?;
+    if home.trim().is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(home).join(".config"))
+}
+
+fn default_suite_theme_path_from(xdg: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+    Some(xdg_config_base_from(xdg, home)?.join("wls").join("theme.conf"))
+}
+
+fn default_config_candidates_from(xdg: Option<&str>, home: Option<&str>) -> Option<[PathBuf; 2]> {
+    let base_dir = xdg_config_base_from(xdg, home)?.join("wls-term");
     Some([base_dir.join("config"), base_dir.join("config.conf")])
 }
 
@@ -246,10 +272,15 @@ fn load_config_with_env(
         let cfg = load_required_config_file(&expanded, home)?;
         return Ok((cfg, Some(expanded)));
     }
+    let mut base = AppConfig::default();
+    if let Some(theme_path) = default_suite_theme_path_from(xdg, home) {
+        apply_optional_suite_theme(&mut base, &theme_path)?;
+    }
     let Some(candidates) = default_config_candidates_from(xdg, home) else {
-        return Ok((AppConfig::default(), None));
+        base.apply_adaptive_palette();
+        return Ok((base, None));
     };
-    load_optional_config_candidates(&candidates, home)
+    load_optional_config_candidates_with_base(base, &candidates, home)
 }
 
 fn load_required_config_file(path: &Path, home: Option<&str>) -> Result<AppConfig, String> {
@@ -258,16 +289,18 @@ fn load_required_config_file(path: &Path, home: Option<&str>) -> Result<AppConfi
     parse_config_str_with_home(&text, home).map_err(|e| format!("in '{}': {e}", path.display()))
 }
 
-fn load_optional_config_candidates(
+fn load_optional_config_candidates_with_base(
+    mut base: AppConfig,
     candidates: &[PathBuf],
     home: Option<&str>,
 ) -> Result<(AppConfig, Option<PathBuf>), String> {
     for path in candidates {
         match read_bounded_config(path) {
             Ok(text) => {
-                let cfg = parse_config_str_with_home(&text, home)
+                parse_config_str_into(&mut base, &text, home)
                     .map_err(|e| format!("in '{}': {e}", path.display()))?;
-                return Ok((cfg, Some(path.clone())));
+                base.apply_adaptive_palette();
+                return Ok((base, Some(path.clone())));
             }
             Err(ReadConfigError::Io(err)) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => {
@@ -275,13 +308,19 @@ fn load_optional_config_candidates(
             }
         }
     }
-    Ok((AppConfig::default(), None))
+    base.apply_adaptive_palette();
+    Ok((base, None))
 }
 
 #[cfg(test)]
 fn load_optional_config_file(path: &Path) -> Result<AppConfig, String> {
     let home = env::var("HOME").ok();
-    load_optional_config_candidates(&[path.to_path_buf()], home.as_deref()).map(|(cfg, _)| cfg)
+    load_optional_config_candidates_with_base(
+        AppConfig::default(),
+        &[path.to_path_buf()],
+        home.as_deref(),
+    )
+    .map(|(cfg, _)| cfg)
 }
 
 fn read_bounded_config(path: &Path) -> Result<String, ReadConfigError> {
@@ -332,6 +371,41 @@ fn parse_theme_rgb(raw: &str) -> Result<Rgb, String> {
     Rgb::parse(trimmed)
 }
 
+/// Strips an inline `# ...` comment preceded by ASCII whitespace outside quotes while
+/// preserving hex colors such as `#RRGGBB` and `#RRGGBBAA`.
+fn strip_inline_comment(raw: &str) -> &str {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if (b == b'"' || b == b'\'') && idx == 0 {
+                    quote = Some(b);
+                } else if b == b'#' && idx > 0 && matches!(bytes[idx - 1], b' ' | b'\t') {
+                    return s[..idx].trim_end();
+                }
+            }
+        }
+    }
+    s
+}
+
+/// Applies optional shared suite theme (`$XDG_CONFIG_HOME/wls/theme.conf` or
+/// `~/.config/wls/theme.conf`) before user config if present; silently ignores `NotFound`.
+fn apply_optional_suite_theme(cfg: &mut AppConfig, path: &Path) -> Result<(), String> {
+    match read_bounded_config(path) {
+        Ok(text) => parse_theme_str(cfg, &text, path),
+        Err(ReadConfigError::Io(err)) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("failed to read theme '{}': {err}", path.display())),
+    }
+}
+
 /// Applies flat shared suite theme tokens (`bg`, `fg`, `accent`, `muted`, `border`) from
 /// an included `theme = <path>` file (strictly depth = 1; nested `theme` directives are rejected).
 fn apply_theme_file(
@@ -347,6 +421,13 @@ fn apply_theme_file(
     let path = Path::new(&expanded);
     let text = read_bounded_config(path)
         .map_err(|e| format!("line {line_no}: failed to read theme '{}': {e}", path.display()))?;
+    parse_theme_str(cfg, &text, path)
+}
+
+/// Parses flat shared suite theme tokens with unified suite semantics: case-insensitive keys,
+/// whitespace-preceded inline `#` comments (keeping `#RRGGBB`/`#RRGGBBAA`), and warn+ignore
+/// on unknown suite tokens so cross-app keys never hard-fail reload.
+fn parse_theme_str(cfg: &mut AppConfig, text: &str, path: &Path) -> Result<(), String> {
     for (idx, raw_line) in text.lines().enumerate() {
         let theme_line = idx + 1;
         let line = raw_line.trim();
@@ -360,8 +441,9 @@ fn apply_theme_file(
             ));
         };
         let key = raw_key.trim();
-        let val = unquote(raw_val.trim());
-        match key {
+        let val = unquote(strip_inline_comment(raw_val));
+        let key_lower = key.to_ascii_lowercase();
+        match key_lower.as_str() {
             "theme" => {
                 return Err(format!(
                     "in theme '{}' line {theme_line}: nested 'theme' include is not allowed (max depth 1)",
@@ -395,10 +477,10 @@ fn apply_theme_file(
                 );
             }
             _ => {
-                return Err(format!(
-                    "in theme '{}' line {theme_line}: unknown theme key '{key}'",
+                crate::log_warn!(
+                    "in theme '{}' line {theme_line}: ignoring unknown theme key '{key}'",
                     path.display()
-                ));
+                );
             }
         }
     }
@@ -407,7 +489,16 @@ fn apply_theme_file(
 
 fn parse_config_str_with_home(input: &str, home: Option<&str>) -> Result<AppConfig, String> {
     let mut cfg = AppConfig::default();
+    parse_config_str_into(&mut cfg, input, home)?;
+    cfg.apply_adaptive_palette();
+    Ok(cfg)
+}
 
+fn parse_config_str_into(
+    cfg: &mut AppConfig,
+    input: &str,
+    home: Option<&str>,
+) -> Result<(), String> {
     for (idx, raw_line) in input.lines().enumerate() {
         let line_no = idx + 1;
         let line = raw_line.trim();
@@ -424,7 +515,7 @@ fn parse_config_str_with_home(input: &str, home: Option<&str>) -> Result<AppConf
 
         match key {
             "theme" => {
-                apply_theme_file(&mut cfg, val, home, line_no)?;
+                apply_theme_file(cfg, val, home, line_no)?;
             }
             "background" | "bg" => {
                 cfg.background =
@@ -482,6 +573,7 @@ fn parse_config_str_with_home(input: &str, home: Option<&str>) -> Result<AppConf
                 if let Some(idx) = parse_palette_key(key) {
                     cfg.palette[idx] =
                         Rgb::parse(val).map_err(|e| format!("line {line_no}: {e}"))?;
+                    cfg.explicit_palette_mask |= 1u16 << idx;
                 } else {
                     return Err(format!("line {line_no}: unknown config key '{key}'"));
                 }
@@ -489,7 +581,7 @@ fn parse_config_str_with_home(input: &str, home: Option<&str>) -> Result<AppConf
         }
     }
 
-    Ok(cfg)
+    Ok(())
 }
 
 fn parse_palette_key(key: &str) -> Option<usize> {
@@ -1015,5 +1107,97 @@ mod tests {
         assert_eq!(parse_theme_rgb("charcoal"), Rgb::parse("charcoal"));
         assert_eq!(parse_theme_rgb("#14171eFF"), Ok(Rgb(0x14, 0x17, 0x1E)));
         assert!(parse_theme_rgb("#14171eZZ").is_err());
+    }
+
+    #[test]
+    fn theme_parser_supports_case_insensitive_keys_unknown_suite_tokens_and_inline_comments() {
+        let dir = unique_temp_path("theme-unified");
+        std::fs::create_dir_all(&dir.0).expect("mkdir");
+        let theme_file = dir.0.join("theme.conf");
+        std::fs::write(
+            &theme_file,
+            "\
+# Suite theme with mixed case, inline comments, and cross-app tokens
+BG = #F4F6FA   # light canvas
+Foreground = \"#1E2430\" # ink text
+ACCENT = #2A6FD9FF\t# alpha-suffixed accent
+Muted = #5C677D # muted label
+BORDER = #CBD3E1
+urgent = #D20F39 # wls-topbar / wls-wm token (warn + ignore)
+hover_bg = #00000018
+",
+        )
+        .expect("write unified theme");
+
+        let cfg = parse_config_str_with_home(&format!("theme = {}\n", theme_file.display()), None)
+            .expect("unified theme must parse without failing on unknown suite keys");
+        assert_eq!(cfg.background, Rgb(0xF4, 0xF6, 0xFA));
+        assert_eq!(cfg.foreground, Rgb(0x1E, 0x24, 0x30));
+        assert_eq!(cfg.theme_accent, Some(Rgb(0x2A, 0x6F, 0xD9)));
+        assert_eq!(cfg.theme_muted, Some(Rgb(0x5C, 0x67, 0x7D)));
+        assert_eq!(cfg.theme_border, Some(Rgb(0xCB, 0xD3, 0xE1)));
+        // Light background auto-selects high-contrast ANSI_16_LIGHT palette.
+        assert_eq!(cfg.palette, ANSI_16_LIGHT);
+
+        // Uppercase nested THEME include is still rejected (max depth 1).
+        let nested = dir.0.join("nested-upper.conf");
+        std::fs::write(&nested, format!("THEME = {}\n", theme_file.display())).expect("write");
+        assert!(parse_config_str_with_home(&format!("theme = {}\n", nested.display()), None).is_err());
+    }
+
+    #[test]
+    fn auto_loads_optional_suite_theme_before_user_config_and_adapts_palette() {
+        let xdg = unique_temp_path("xdg-autotheme");
+        let wls_dir = xdg.0.join("wls");
+        let term_dir = xdg.0.join("wls-term");
+        std::fs::create_dir_all(&wls_dir).expect("mkdir wls");
+        std::fs::create_dir_all(&term_dir).expect("mkdir wls-term");
+
+        std::fs::write(
+            wls_dir.join("theme.conf"),
+            "bg = #F4F6FA\nfg = #1E2430\naccent = #2A6FD9\n",
+        )
+        .expect("write theme.conf");
+
+        // 1) With no user wls-term config, wls/theme.conf applies out of the box + ANSI_16_LIGHT.
+        let (cfg_no_user, src_none) =
+            load_config_with_env(None, None, xdg.0.to_str(), None).expect("load auto theme");
+        assert_eq!(src_none, None);
+        assert_eq!(cfg_no_user.background, Rgb(0xF4, 0xF6, 0xFA));
+        assert_eq!(cfg_no_user.foreground, Rgb(0x1E, 0x24, 0x30));
+        assert_eq!(cfg_no_user.theme_accent, Some(Rgb(0x2A, 0x6F, 0xD9)));
+        assert_eq!(cfg_no_user.palette, ANSI_16_LIGHT);
+
+        // 2) User config without color overrides keeps auto-loaded theme + custom color1 only.
+        std::fs::write(term_dir.join("config"), "font_size = 17.0\ncolor1 = #AA0000\n")
+            .expect("write user config");
+        let (mut cfg_with_user, src_user) =
+            load_config_with_env(None, None, xdg.0.to_str(), None).expect("load with user config");
+        assert!(src_user.is_some());
+        assert_eq!(cfg_with_user.font_size, 17.0);
+        assert_eq!(cfg_with_user.background, Rgb(0xF4, 0xF6, 0xFA));
+        assert_eq!(cfg_with_user.palette[1], Rgb(0xAA, 0x00, 0x00));
+        assert_eq!(cfg_with_user.palette[4], ANSI_16_LIGHT[4]);
+
+        // 3) CLI --bg override to dark switches unconfigured slots back to ANSI_16 while preserving color1.
+        let overrides = CliOverrides {
+            background: Some(Rgb(0x14, 0x17, 0x1E)),
+            ..CliOverrides::default()
+        };
+        overrides.apply_to(&mut cfg_with_user);
+        assert_eq!(cfg_with_user.palette[1], Rgb(0xAA, 0x00, 0x00));
+        assert_eq!(cfg_with_user.palette[4], ANSI_16[4]);
+
+        // 4) User config with explicit dark background overrides auto-loaded light theme.
+        std::fs::write(
+            term_dir.join("config"),
+            "background = #14171E\nforeground = #DCE3F0\n",
+        )
+        .expect("write overriding user config");
+        let (cfg_override, _) =
+            load_config_with_env(None, None, xdg.0.to_str(), None).expect("load override");
+        assert_eq!(cfg_override.background, Rgb(0x14, 0x17, 0x1E));
+        assert_eq!(cfg_override.foreground, Rgb(0xDC, 0xE3, 0xF0));
+        assert_eq!(cfg_override.palette, ANSI_16);
     }
 }

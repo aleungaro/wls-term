@@ -165,15 +165,17 @@ fn run(cfg: AppConfig, cli_overrides: CliOverrides) -> Result<i32, String> {
     let primary_selection_manager = PrimarySelectionManagerState::bind(&globals, &qh).ok();
     let cursor_shape_manager = CursorShapeManager::bind(&globals, &qh).ok();
 
+    let app_id = cfg.app_id.unwrap_or_else(|| APP_NAME.to_string());
     let surface = compositor.create_surface(&qh);
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
     window.set_title(cfg.title.as_deref().unwrap_or(APP_NAME));
-    window.set_app_id(cfg.app_id.as_deref().unwrap_or(APP_NAME));
+    window.set_app_id(&app_id);
     window.set_min_size(Some((160, 100)));
 
+    let activation = ActivationState::bind(&globals, &qh).ok();
     if let Ok(token) = env::var("XDG_ACTIVATION_TOKEN") {
         if !token.is_empty() {
-            if let Ok(activation) = ActivationState::bind(&globals, &qh) {
+            if let Some(ref activation) = activation {
                 activation.activate::<App>(window.wl_surface(), token);
             }
         }
@@ -258,7 +260,7 @@ fn run(cfg: AppConfig, cli_overrides: CliOverrides) -> Result<i32, String> {
             }
         }
         Err(err) => {
-            crate::log_warn!("failed to create signalfd for SIGUSR1/SIGTERM/SIGINT: {err}");
+            crate::log_warn!("failed to create signalfd for SIGUSR1/SIGHUP/SIGTERM/SIGINT: {err}");
         }
     }
 
@@ -295,6 +297,8 @@ fn run(cfg: AppConfig, cli_overrides: CliOverrides) -> Result<i32, String> {
         fractional_scale,
         text_input,
         cursor_shape_manager,
+        activation,
+        app_id,
         clipboard: WaylandClipboard::new(
             data_device_manager,
             primary_selection_manager,
@@ -349,6 +353,7 @@ fn run(cfg: AppConfig, cli_overrides: CliOverrides) -> Result<i32, String> {
         shm_exhausted_logged: false,
         wayland_flush_needed,
         wayland_flush_armed: false,
+        wayland_flush_token: None,
         keyboard: None,
         keyboard_seat: None,
         pointer_seat: None,
@@ -361,6 +366,7 @@ fn run(cfg: AppConfig, cli_overrides: CliOverrides) -> Result<i32, String> {
         parser: BoundedVteParser::new(),
         pty,
         pty_write_queue: VecDeque::new(),
+        last_pty_drop_warn: None,
         pty_token,
         pty_interest,
         topbar: TopbarTracker::with_initial_cwd(initial_cwd),
@@ -368,6 +374,7 @@ fn run(cfg: AppConfig, cli_overrides: CliOverrides) -> Result<i32, String> {
         idle_poll_ticks_left: 0,
         last_proc_poll: Some(Instant::now()),
         bell_active: false,
+        bell_activation_pending: false,
         bell_timer_token: None,
         sync_timed_out: false,
         sync_timer_token: None,

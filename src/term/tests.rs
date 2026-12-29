@@ -740,7 +740,7 @@ fn esc_c_ris_resets_in_place_without_reallocating_cells() {
         &mut term,
         b"L1\r\nL2\r\nL3\r\nL4\r\nL5\x1b[2;3r\x1b[?1h\x1b[?1000h\x1b[?1004h\x1b[?1006h\x1b[?2004h\x1b[?2026h\x1b[?7l\x1b[?25l\x1b[4 q\x1b(0\x1b7\x1b]0;dirty-title\x07\x1b[6n\x07X\x1b[4b",
     );
-    term.pending_clipboard = Some("stale".to_string());
+    term.pending_clipboard = Some(Box::new("stale".to_string()));
     term.set_selection(Some(Selection::range(
         GridPoint { abs_row: 0, col: 0 },
         GridPoint { abs_row: 0, col: 1 },
@@ -3666,4 +3666,103 @@ fn bounded_vte_fuzz_2500_iterations_with_osc_graphemes_search_urls_resize_and_re
             );
         }
     }
+}
+
+#[test]
+fn set_max_scrollback_on_alt_screen_evicts_saved_primary_hyperlinks_and_graphemes() {
+    let mut term = Terminal::with_config(20, 3, DEFAULT_FG, DEFAULT_BG, 10);
+    let mut parser = super::BoundedVteParser::new();
+
+    // Populate primary scrollback with an OSC 8 hyperlink and a multi-codepoint grapheme cluster.
+    parser.advance(
+        &mut term,
+        "\x1b]8;;https://example.org/evict\x1b\\link\x1b]8;;\x1b\\ e\u{0301}\r\nline1\r\nline2\r\nline3\r\nline4\r\n"
+            .as_bytes(),
+    );
+    assert!(term.scrollback_len() >= 2);
+    assert!(term.hyperlink_store.as_deref().is_some_and(|s| !s.spans.is_empty()));
+    assert!(term.grapheme_store.as_deref().is_some_and(|s| !s.entries.is_empty()));
+
+    // Enter alt-screen and shrink scrollback to 0 while on alt-screen.
+    parser.advance(&mut term, b"\x1b[?1049hALT_CONTENT");
+    assert!(term.is_alt_screen());
+    term.set_max_scrollback(0);
+    assert_eq!(term.scrollback_len(), 0);
+
+    // Leave alt-screen: saved primary hyperlink_store and grapheme_store must have evicted stale rows.
+    parser.advance(&mut term, b"\x1b[?1049l");
+    assert!(!term.is_alt_screen());
+    assert!(
+        term.hyperlink_store.as_deref().is_none_or(|s| s.spans.is_empty()),
+        "saved primary hyperlink_store must evict expired scrollback spans on set_max_scrollback"
+    );
+    assert!(
+        term.grapheme_store.as_deref().is_none_or(|s| s.entries.is_empty()),
+        "saved primary grapheme_store must evict expired scrollback graphemes on set_max_scrollback"
+    );
+}
+
+#[test]
+fn osc133_prompt_navigation_jumps_between_prompts_evicts_and_respects_bounds() {
+    assert_eq!(size_of::<Cell>(), 12);
+    assert!(
+        size_of::<Terminal>() <= 680,
+        "Terminal size must stay <= 680 B (was {})",
+        size_of::<Terminal>()
+    );
+
+    let mut term = Terminal::with_config(30, 4, DEFAULT_FG, DEFAULT_BG, 64);
+    let mut parser = super::BoundedVteParser::new();
+
+    // Zero allocation before any OSC 133;A arrives.
+    assert!(term.prompt_rows.is_none());
+    assert!(!term.jump_to_prev_prompt());
+    assert!(!term.jump_to_next_prompt());
+
+    // Emit 3 prompts separated by output lines so earlier prompts scroll into scrollback.
+    parser.advance(&mut term, b"\x1b]133;A\x1b\\$ cmd1\r\nout1a\r\nout1b\r\nout1c\r\n");
+    parser.advance(&mut term, b"\x1b]133;A;aid=42\x07$ cmd2\r\nout2a\r\nout2b\r\nout2c\r\n");
+    // Duplicate OSC 133;A on same row deduplicates cleanly.
+    parser.advance(&mut term, b"\x1b]133;A\x1b\\\x1b]133;A\x1b\\$ cmd3\r\nout3a\r\nout3b\r\n");
+    assert_eq!(term.prompt_rows_len(), 3);
+    assert_eq!(term.display_offset, 0);
+
+    // Jump up to cmd3? cmd3 is at abs_row 8, hist_len is 8 -> top_abs is already 8, so prev jumps to cmd2 (abs_row 4).
+    assert!(term.jump_to_prev_prompt());
+    assert_eq!(row_text(term.visible_row(0)), "$ cmd2");
+
+    // Jump up again to cmd1 (abs_row 0).
+    assert!(term.jump_to_prev_prompt());
+    assert_eq!(row_text(term.visible_row(0)), "$ cmd1");
+
+    // No prompt above cmd1 -> no-op.
+    assert!(!term.jump_to_prev_prompt());
+
+    // Jump down to cmd2.
+    assert!(term.jump_to_next_prompt());
+    assert_eq!(row_text(term.visible_row(0)), "$ cmd2");
+
+    // Jump down to cmd3 (live bottom, display_offset == 0).
+    assert!(term.jump_to_next_prompt());
+    assert_eq!(term.display_offset, 0);
+    assert!(!term.jump_to_next_prompt());
+
+    // Alt-screen ignores OSC 133;A and disables prompt jumping.
+    parser.advance(&mut term, b"\x1b[?1049h\x1b]133;A\x1b\\alt");
+    assert_eq!(term.prompt_rows_len(), 3);
+    assert!(!term.jump_to_prev_prompt());
+    parser.advance(&mut term, b"\x1b[?1049l");
+
+    // Ring buffer caps at MAX_PROMPT_MARKS (2048) and evicts expired rows on scrollback shrink/clear.
+    for i in 0..(super::MAX_PROMPT_MARKS + 64) {
+        let s = format!("\x1b]133;A\x1b\\p{i}\r\n");
+        parser.advance(&mut term, s.as_bytes());
+    }
+    assert!(term.prompt_rows_len() <= super::MAX_PROMPT_MARKS);
+
+    // CSI 3 J clears scrollback and evicts scrollback prompt markers; RIS clears all.
+    parser.advance(&mut term, b"\x1b[3J");
+    assert!(term.prompt_rows_len() <= term.rows);
+    parser.advance(&mut term, b"\x1bc");
+    assert!(term.prompt_rows.is_none());
 }

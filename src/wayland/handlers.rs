@@ -192,7 +192,15 @@ impl WindowHandler for App {
 impl ActivationHandler for App {
     type RequestUdata = ();
 
-    fn new_token(&mut self, _token: String, _data: &RequestData<()>) {}
+    fn new_token(&mut self, token: String, _data: &RequestData<()>) {
+        self.bell_activation_pending = false;
+        if !self.focused && !token.is_empty() {
+            if let Some(ref activation) = self.activation {
+                activation.activate::<App>(self.window.wl_surface(), token);
+                self.flush_wayland();
+            }
+        }
+    }
 }
 
 /// Selects the preferred seat index for Wayland clipboard/primary-selection binding:

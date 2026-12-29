@@ -9,24 +9,30 @@
 #   wls-term --check-config
 #
 # Live-reload running instances without restarting your shell:
-#   pkill -USR1 wls-term
+#   pkill -HUP wls-term   (or pkill -USR1 wls-term)
 # Note: CLI flags (--no-osc52, --no-topbar, --bg, --scrollback, etc.)
-# always take precedence and are preserved across SIGUSR1 reloads.
-# Note: Only full-line `#` comments are supported (hex colors start with `#`).
+# always take precedence and are preserved across SIGHUP/SIGUSR1 reloads.
+# Note: In main config, only full-line `#` comments are supported.
+# Shared theme files (`theme.conf`) also support case-insensitive keys,
+# whitespace-preceded inline `#` comments, and ignore unknown suite tokens.
 
-# Optional shared Wayland Simple theme include (depth = 1, expands leading ~/).
-# Reads flat bg, fg, accent, muted, and border tokens (#RRGGBB).
-# Any explicit color keys declared AFTER `theme = ...` override the theme file,
-# and `pkill -USR1 wls-term` reloads the theme live while preserving CLI flags.
+# Shared Wayland Simple theme (`~/.config/wls/theme.conf` or
+# `$XDG_CONFIG_HOME/wls/theme.conf`) is auto-loaded automatically when present
+# BEFORE this file, so `wls-theme dark|light` works out of the box.
+# Use `theme = <path>` to explicitly include a different theme file (depth = 1).
+# Any explicit color keys below override the theme file.
 # theme = ~/.config/wls/theme.conf
 
-# Default unified Wayland Simple dark palette (accent: #7FC8FF)
+# Default unified Wayland Simple dark palette (accent: #7FC8FF).
+# Left commented out so auto-loaded `~/.config/wls/theme.conf` applies by default.
 # Named presets: default, catppuccin, mocha, black, charcoal, slate, navy,
 #                dracula, nord, gruvbox, solarized-dark, solarized-light, white
-background = #14171E
-foreground = #DCE3F0
+# background = #14171E
+# foreground = #DCE3F0
 
-# Optional 16-color ANSI palette overrides (color0..color7 normal, color8..color15 bright)
+# Optional 16-color ANSI palette overrides (color0..color7 normal, color8..color15 bright).
+# Unconfigured entries auto-adapt to a high-contrast light-mode palette when the
+# resolved background is light (relative luminance > 0.5).
 # color0 = #45475a
 # color1 = #f38ba8
 # color2 = #a6e3a1
@@ -74,4 +80,4 @@ scrollback = 3000
 padding = 8
 
 # Diagnostics:
-#   WLS_TERM_LOG=error|warn|info|debug  (or pass --verbose for debug logging)
+#   WLS_TERM_LOG=off|error|warn|info|debug  (default: warn; or pass --verbose for debug)

@@ -1,4 +1,4 @@
-.TH WLS-TERM 1 "2026-12-27" "wls-term 1.18.0" "User Commands"
+.TH WLS-TERM 1 "2026-12-29" "wls-term 1.19.0" "User Commands"
 .SH NAME
 wls-term \- Wayland Simple Term, a minimal native Wayland terminal emulator
 .SH SYNOPSIS
@@ -49,7 +49,7 @@ Hide the top header bar (explicit override of \fBtopbar = auto\fR or \fBtopbar =
 .TP
 .B \-\-no\-osc52
 Disable OSC 52 clipboard write sequences (overrides an opt-in \fBosc52\fR config setting,
-including across \fBSIGUSR1\fR live config reloads).
+including across \fBSIGHUP\fR/\fBSIGUSR1\fR live config reloads).
 .TP
 .B \-\-verbose
 Enable verbose diagnostic logging (\fBdebug\fR level; see \fBWLS_TERM_LOG\fR).
@@ -67,25 +67,30 @@ Show application name, version, and usage information, then exit.
 .BR \-v ", " \-V ", " \-\-version
 Show application name and version, then exit.
 .SH CONFIGURATION
-Unless \fB\-c\fR is given, \fBwls-term\fR checks \fB$WLS_TERM_CONFIG\fR first and
-otherwise loads \fI$XDG_CONFIG_HOME/wls-term/config\fR (falling back to
+Unless \fB\-c\fR or \fB$WLS_TERM_CONFIG\fR is given, \fBwls-term\fR automatically
+preloads \fI$XDG_CONFIG_HOME/wls/theme.conf\fR (or \fI~/.config/wls/theme.conf\fR)
+if present, and then loads \fI$XDG_CONFIG_HOME/wls-term/config\fR (falling back to
 \fI$XDG_CONFIG_HOME/wls-term/config.conf\fR) or \fI~/.config/wls-term/config\fR
 (falling back to \fI~/.config/wls-term/config.conf\fR). An annotated example is
 installed at \fI/usr/share/wls-term/config.example\fR.
 Files use \fBkey = value\fR syntax with full-line \fB#\fR comments (max 64 KiB).
 CLI options always override config file values and are preserved across
-\fBSIGUSR1\fR reloads.
+\fBSIGHUP\fR/\fBSIGUSR1\fR reloads.
 .TP
 .B theme
 Path to a shared flat Wayland Simple theme file (e.g.
 \fI~/.config/wls/theme.conf\fR, expands leading \fB~/\fR via \fBHOME\fR,
-include depth \fB1\fR). Applies \fBbg\fR, \fBfg\fR, \fBaccent\fR,
-\fBmuted\fR, and \fBborder\fR color tokens; explicit keys declared after
-\fBtheme\fR override the included file, and \fBSIGUSR1\fR reloads the theme
-live while preserving active CLI overrides.
+include depth \fB1\fR). Applies case-insensitive \fBbg\fR, \fBfg\fR,
+\fBaccent\fR, \fBmuted\fR, and \fBborder\fR color tokens (with whitespace-preceded
+inline \fB#\fR comments and warn-and-ignore on unknown suite tokens); explicit
+keys declared after \fBtheme\fR override the included file, and
+\fBSIGHUP\fR/\fBSIGUSR1\fR reloads the theme live while preserving active CLI
+overrides and reusing warm font caches on color-only reloads.
 .TP
 .BR background ", " bg
-Background color (default: \fB#14171E\fR).
+Background color (default: \fB#14171E\fR). When the resolved background is light
+(relative luminance > 0.5), unconfigured ANSI palette entries and text selection
+colors automatically switch to a high-contrast light-mode palette.
 .TP
 .BR foreground ", " fg
 Foreground text color (default: \fB#DCE3F0\fR).
@@ -161,6 +166,11 @@ Paste from the Wayland primary selection.
 .BR Ctrl+Shift+= " / " Ctrl+Shift+- " / " Ctrl+Shift+0
 Zoom in, zoom out, or reset font size.
 .TP
+.BR Ctrl+Shift+Up " / " Ctrl+Shift+Down
+Jump the viewport to the previous or next shell prompt marked with
+\fBOSC 133;A\fR (primary screen; forwarded as CSI-modified arrows on the
+alternate screen).
+.TP
 .BR Shift+PageUp " / " Shift+PageDown
 Scroll history up or down by one page.
 .TP
@@ -184,15 +194,21 @@ the compositor, or right-click the top bar to open the compositor window menu
 (\fBxdg_toplevel.show_window_menu\fR).
 .SH SIGNALS
 .TP
-.B SIGUSR1
-Atomically reload the configuration file live (colors, ANSI palette, cursor
-style/color, font/size, padding, scrollback cap, topbar, and OSC 52 setting)
-without restarting the shell. Active CLI overrides (such as \fB\-\-no\-osc52\fR
-and \fB\-\-no\-topbar\fR) are preserved, and invalid configs or fonts roll back
-without mutating running state.
+.BR SIGHUP ", " SIGUSR1
+Atomically reload the configuration file and shared suite theme live (colors,
+ANSI palette, cursor style/color, font/size, padding, scrollback cap, topbar,
+and OSC 52 setting) without restarting the shell. Active CLI overrides (such as
+\fB\-\-no\-osc52\fR and \fB\-\-no\-topbar\fR) are preserved, color-only reloads
+reuse warm font caches, and invalid configs or fonts roll back without mutating
+running state.
 .TP
 .BR SIGTERM ", " SIGINT
 Cleanly shut down and deliver \fBSIGHUP\fR to the child shell's process group.
+.SH URGENCY
+When the terminal receives \fBBEL\fR (\fB0x07\fR) while unfocused, it requests an
+\fBxdg_activation_v1\fR attention token and activates its surface so compositors
+such as \fBwls-wm\fR mark the window urgent (lighting the urgent indicator in
+\fBwls-topbar\fR) in addition to the local visual bell accent.
 .SH ENVIRONMENT
 .TP
 .B WLS_TERM_CONFIG

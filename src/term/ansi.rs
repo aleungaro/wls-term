@@ -1224,7 +1224,7 @@ impl Terminal {
             }
         };
         self.clean_reset = false;
-        self.pending_clipboard = Some(sanitize_osc52_text(text));
+        self.pending_clipboard = Some(Box::new(sanitize_osc52_text(text)));
     }
 }
 
@@ -1444,6 +1444,11 @@ impl Perform for Terminal {
             }
             b"8" => self.handle_osc_8(params),
             b"52" => self.handle_osc_52(params),
+            b"133" => {
+                if params.get(1).copied() == Some(b"A".as_slice()) {
+                    self.record_prompt_start();
+                }
+            }
             _ => {}
         }
     }
@@ -1852,6 +1857,7 @@ impl Perform for Terminal {
                         if self.grapheme_store.is_some() {
                             self.clear_grapheme_rows_live(0, self.rows - 1);
                         }
+                        self.clear_live_prompts();
                         self.mark_all_dirty();
                     }
                     3 => self.clear_scrollback(),

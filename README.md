@@ -9,8 +9,8 @@
 ## Highlights
 
 - **Pure Native Wayland:** `wl_shm` double-buffered dirty-row rendering, fractional scaling (`wp_fractional_scale_v1` + `wp_viewporter`), opaque surface hint, native Wayland IME (`zwp_text_input_v3`) with inline preedit and cursor-rectangle tracking, and compositor cursor shapes.
-- **Full TUI & Unicode 16.0 Compliance:** `xterm-256color` VT parity, pure-Rust Unicode 16.0 grapheme widths with lazy sparse multi-codepoint grapheme cluster preservation for selection copy, lazy multi-font fallback chain (monospace, symbols, CJK), Kitty keyboard protocol, `modifyOtherKeys`, SGR mouse reporting, synchronized output (`?2026`), `OSC 7` working directory reporting, `CELL_WRAP`-aware resize reflow, and pixel-exact box/block/braille drawing.
-- **Clipboard, Selection, Search & URL Workflows:** Drag, double-click word, and triple-click logical-line selection with primary selection + clipboard, Wayland drag-and-drop file path pasting (`text/uri-list`), incremental scrollback search (`Ctrl+Shift+F`), same-CWD sibling spawning (`Ctrl+Shift+N`), keyboard URL hint picker (`Ctrl+Shift+O`, `Shift` to copy), `OSC 8` hyperlinks and plain-text `http(s)://` `Ctrl+Click` launching via `xdg-open`, opt-in write-only `OSC 52`, shared `theme = <path>` include, and atomic `SIGUSR1` live config reload.
+- **Full TUI & Unicode 16.0 Compliance:** `xterm-256color` VT parity, pure-Rust Unicode 16.0 grapheme widths with lazy sparse multi-codepoint grapheme cluster preservation for selection copy, lazy multi-font fallback chain (monospace, symbols, CJK), Kitty keyboard protocol, `modifyOtherKeys`, SGR mouse reporting, synchronized output (`?2026`), `OSC 7` working directory reporting, `OSC 133;A` semantic prompt navigation (`Ctrl+Shift+Up/Down`), `CELL_WRAP`-aware resize reflow, and pixel-exact box/block/braille drawing.
+- **Clipboard, Selection, Search & URL Workflows:** Drag, double-click word, and triple-click logical-line selection with primary selection + clipboard, Wayland drag-and-drop file path pasting (`text/uri-list`), incremental scrollback search (`Ctrl+Shift+F`), same-CWD sibling spawning (`Ctrl+Shift+N`), keyboard URL hint picker (`Ctrl+Shift+O`, `Shift` to copy), `OSC 8` hyperlinks and plain-text `http(s)://` `Ctrl+Click` launching via `xdg-open`, opt-in write-only `OSC 52`, unfocused `BEL` urgency via `xdg-activation-v1`, out-of-the-box `~/.config/wls/theme.conf` auto-loading with adaptive light-mode ANSI/selection palettes, and zero-stall `SIGHUP`/`SIGUSR1` live config reload.
 - **Minimal Smart Top Bar:** Optional 28 px light/dark-harmonized header (`topbar = auto|on|off`, auto-hiding under `zxdg_decoration_manager_v1` SSD compositors like `wls-wm`) showing live CWD, active command, scrollback offset, visual `BEL`, close button (`×`), and Wayland headerbar drag/maximize/menu controls — with a compact bottom search overlay strip whenever the top bar is hidden.
 - **Lightweight & Quiet:** `1.59 MiB` release binary, `~1.6 MiB` host PSS (`292 KiB` private RAM), `0.0` idle wakeups/sec, 1 OS thread, 3 dynamic libs (`libxkbcommon`, `libgcc_s`, `libc`).
 - **Security Hardened:** `#![deny(unsafe_code)]` outside `src/pty.rs` and `src/render/font_mmap.rs`, isolated PTY child FDs, bounded parsers/pools/pipes, strict URL & `OSC 52` validation, and Bidi/control sanitization.
@@ -69,14 +69,15 @@ window-rule {
 
 ## Configuration
 
-Loaded from `$WLS_TERM_CONFIG`, `$XDG_CONFIG_HOME/wls-term/config` (or `config.conf`), or `~/.config/wls-term/config` (or `config.conf`) — override with `-c` / `--config <PATH>` and validate with `--check-config`. See [extra/config.example](extra/config.example) (installed to `/usr/share/wls-term/config.example`). All keys are optional and CLI flags override config values (and are preserved across atomic `SIGUSR1` live reloads):
+Loaded from `$WLS_TERM_CONFIG`, `$XDG_CONFIG_HOME/wls-term/config` (or `config.conf`), or `~/.config/wls-term/config` (or `config.conf`) — override with `-c` / `--config <PATH>` and validate with `--check-config`. When using the default XDG path, `~/.config/wls/theme.conf` (or `$XDG_CONFIG_HOME/wls/theme.conf`) is auto-loaded first if present so `wls-theme dark|light` works out of the box (with adaptive high-contrast light-mode ANSI and selection palettes when the resolved background is light). See [extra/config.example](extra/config.example) (installed to `/usr/share/wls-term/config.example`). All keys are optional and CLI flags override config values (and are preserved across atomic `SIGHUP` / `SIGUSR1` live reloads):
 
 ```ini
 # ~/.config/wls-term/config (or ~/.config/wls-term/config.conf)
-# Optional shared suite theme (depth = 1; keys below override theme tokens)
+# ~/.config/wls/theme.conf is auto-loaded automatically before this file if present.
+# Optional explicit theme include (depth = 1; keys below override theme tokens)
 # theme = ~/.config/wls/theme.conf
-background = #14171E
-foreground = #DCE3F0
+# background = #14171E
+# foreground = #DCE3F0
 
 # Optional 16-color ANSI palette (color0..color7 normal, color8..color15 bright)
 # color0 = #45475a
@@ -100,7 +101,7 @@ scrollback = 3000
 padding = 8
 ```
 
-Set `WLS_TERM_FONT=/path/to/font.ttf` to override the primary monospace font, `WLS_TERM_CONFIG=/path/to/config` to select a config file, or `WLS_TERM_LOG=error|warn|info|debug` (or `--verbose`) to control diagnostic stderr logging.
+Set `WLS_TERM_FONT=/path/to/font.ttf` to override the primary monospace font, `WLS_TERM_CONFIG=/path/to/config` to select a config file, or `WLS_TERM_LOG=off|error|warn|info|debug` (default: `warn`; or pass `--verbose` for `debug`) to control diagnostic stderr logging. Send `SIGHUP` or `SIGUSR1` (`pkill -HUP wls-term` / `pkill -USR1 wls-term`) to reload configuration and theme live without restarting running shells. Unfocused `BEL` (`0x07`) emits an `xdg-activation-v1` urgency request so `wls-wm` marks the window urgent and `wls-topbar` lights the urgent indicator.
 
 ## Shortcuts & Mouse
 
@@ -112,6 +113,7 @@ Set `WLS_TERM_FONT=/path/to/font.ttf` to override the primary monospace font, `W
 | `Ctrl + Shift + F` | Incremental case-insensitive scrollback search (`Enter` / `Shift+Enter` next/prev, `Esc` close) |
 | `Ctrl + Shift + N` | Spawn detached sibling `wls-term` window in current working directory (`OSC 7` / `/proc/<fg_pid>/cwd`) |
 | `Ctrl + Shift + O` | Keyboard URL hint picker over visible URLs (type hint to open, `Shift` to copy, `Esc` cancel) |
+| `Ctrl + Shift + Up/Down` | Jump viewport to previous / next `OSC 133;A` shell prompt (forwarded to TUIs on alt-screen) |
 | `Drag & Drop` | Paste shell-escaped local file paths (`text/uri-list`) or dropped text |
 | `Ctrl + Hover` / `Ctrl + Click` | Highlight and open `OSC 8` or `http(s)://` URL via `xdg-open` |
 | `Wheel` / `Touchpad` / `Shift + PgUp/PgDn` | Scroll history (or forward wheel to TUI apps) |

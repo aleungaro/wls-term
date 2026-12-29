@@ -321,6 +321,8 @@ impl<'a> GlyphBatch<'a> {
 /// and a byte-budgeted 2-generation (`hot` + `cold`) glyph bitmap cache.
 pub struct FontRenderer {
     primary: MappedFont,
+    env_font_key: Option<String>,
+    config_font_key: Option<String>,
     fallbacks: OnceCell<Vec<MappedFont>>,
     base_px: f32,
     scale_120: u32,
@@ -347,7 +349,11 @@ impl FontRenderer {
     }
 
     pub fn with_font(base_px: f32, config_font_path: Option<&str>) -> Result<Self, String> {
-        let primary = load_primary_font(config_font_path)?;
+        let env_font_key = env::var("WLS_TERM_FONT")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let primary = load_primary_font_with(env_font_key.as_deref(), config_font_path)?;
         let (cell_width, cell_height, baseline) = {
             let face = Face::parse(primary.as_bytes(), 0)
                 .map_err(|e| format!("Failed to parse font: {e:?}"))?;
@@ -359,6 +365,8 @@ impl FontRenderer {
 
         Ok(Self {
             primary,
+            env_font_key,
+            config_font_key: config_font_path.map(str::to_owned),
             fallbacks,
             base_px,
             scale_120: 120,
@@ -401,6 +409,17 @@ impl FontRenderer {
 
     pub fn base_px(&self) -> f32 {
         self.base_px
+    }
+
+    /// Returns `true` when both `WLS_TERM_FONT` and `config_font_path` match the source keys
+    /// used to create this `FontRenderer`, allowing color/size-only live reloads to reuse the
+    /// mapped font and warm glyph/fallback caches without tearing them down or running `fc-match`.
+    pub fn matches_source(&self, config_font_path: Option<&str>) -> bool {
+        let cur_env = env::var("WLS_TERM_FONT")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.env_font_key == cur_env && self.config_font_key.as_deref() == config_font_path
     }
 
     /// Starts a per-frame glyph rendering batch sharing lazily-parsed primary and fallback `Face`s.
@@ -880,11 +899,6 @@ fn rasterize_with_face<'a>(
     }
 
     empty_glyph()
-}
-
-fn load_primary_font(config_font_path: Option<&str>) -> Result<MappedFont, String> {
-    let env_font = env::var("WLS_TERM_FONT").ok();
-    load_primary_font_with(env_font.as_deref(), config_font_path)
 }
 
 fn load_primary_font_with(
@@ -1648,5 +1662,12 @@ mod tests {
             let chain2 = r2.fallbacks.get().expect("chain initialized");
             assert!(chain2.len() <= MAX_FALLBACK_FONTS);
         }
+    }
+
+    #[test]
+    fn matches_source_enables_color_only_reload_reuse() {
+        let renderer = FontRenderer::new(15.0).expect("init font");
+        assert!(renderer.matches_source(None));
+        assert!(!renderer.matches_source(Some("/usr/share/fonts/TTF/DejaVuSansMono.ttf")));
     }
 }

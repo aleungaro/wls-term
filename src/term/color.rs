@@ -23,10 +23,24 @@ pub const TOPBAR_TEXT_ACTIVE: Rgb = ACCENT_COLOR;
 pub const TOPBAR_CWD_TEXT: Rgb = Rgb(0x7D, 0x87, 0x9B);
 /// Top bar scrollback offset badge color (e.g. `"[↑ 42]"`).
 pub const TOPBAR_SCROLL_BADGE: Rgb = Rgb(0xF9, 0xE2, 0xAF);
-/// Highlight background for mouse-selected text cells.
+/// Highlight background for mouse-selected text cells on dark backgrounds.
 pub const SELECTION_BG: Rgb = Rgb(0x36, 0x41, 0x56);
-/// Highlight foreground for mouse-selected text cells.
+/// Highlight foreground for mouse-selected text cells on dark backgrounds.
 pub const SELECTION_FG: Rgb = DEFAULT_FG;
+/// Highlight background for mouse-selected text cells on light backgrounds.
+pub const SELECTION_BG_LIGHT: Rgb = Rgb(0xC8, 0xD8, 0xF4);
+/// Highlight foreground for mouse-selected text cells on light backgrounds.
+pub const SELECTION_FG_LIGHT: Rgb = Rgb(0x1E, 0x24, 0x30);
+
+/// Returns high-contrast `(selection_fg, selection_bg)` harmonized with `default_bg`.
+#[inline]
+pub const fn selection_colors(default_bg: Rgb) -> (Rgb, Rgb) {
+    if default_bg.is_light() {
+        (SELECTION_FG_LIGHT, SELECTION_BG_LIGHT)
+    } else {
+        (SELECTION_FG, SELECTION_BG)
+    }
+}
 
 /// 24-bit RGB color with Wayland `Argb8888` conversion and CLI color parsing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,10 +51,15 @@ impl Rgb {
         0xFF00_0000 | ((self.0 as u32) << 16) | ((self.1 as u32) << 8) | (self.2 as u32)
     }
 
-    /// Returns `true` if perceived luminance is bright (used to keep the cursor visible).
+    /// Returns `true` if sRGB relative luminance exceeds `0.5` (used for light-mode adaptation).
+    /// Uses pure integer `gamma ≈ 2.0` linearization (`2126*R² + 7152*G² + 722*B² > 0.5 * 10000 * 255²`,
+    /// max `650_250_000 < u32::MAX`) with zero floating-point or `libm` dependencies.
     pub const fn is_light(self) -> bool {
-        let luma = (self.0 as u32 * 299 + self.1 as u32 * 587 + self.2 as u32 * 114) / 1000;
-        luma > 160
+        let r = self.0 as u32;
+        let g = self.1 as u32;
+        let b = self.2 as u32;
+        let lin = r * r * 2126 + g * g * 7152 + b * b * 722;
+        lin > 325_125_000
     }
 
     /// Parses a hex color (`#RRGGBB`, `RRGGBB`, `#RGB`, `RGB`) or a named preset.
@@ -119,6 +138,28 @@ pub const ANSI_16: [Rgb; 16] = [
     Rgb(0xcd, 0xd6, 0xf4), // 15 Bright White
 ];
 
+/// High-contrast light-mode 16-color ANSI palette (Catppuccin Latte inspired, with visibly
+/// distinct bright variants) auto-selected when resolved background is light and no custom
+/// palette entries are configured.
+pub const ANSI_16_LIGHT: [Rgb; 16] = [
+    Rgb(0x4c, 0x4f, 0x69), // 0 Black
+    Rgb(0xd2, 0x0f, 0x39), // 1 Red
+    Rgb(0x40, 0xa0, 0x2b), // 2 Green
+    Rgb(0xdf, 0x8e, 0x1d), // 3 Yellow
+    Rgb(0x1e, 0x66, 0xf5), // 4 Blue
+    Rgb(0x88, 0x39, 0xef), // 5 Magenta
+    Rgb(0x17, 0x92, 0x99), // 6 Cyan
+    Rgb(0x6c, 0x6f, 0x85), // 7 White (muted slate for legibility on light bg)
+    Rgb(0x5c, 0x60, 0x74), // 8 Bright Black (high-contrast comment gray on light bg)
+    Rgb(0xe6, 0x45, 0x53), // 9 Bright Red
+    Rgb(0x2f, 0x8a, 0x1e), // 10 Bright Green
+    Rgb(0xc2, 0x74, 0x0a), // 11 Bright Yellow
+    Rgb(0x1a, 0x53, 0xc8), // 12 Bright Blue
+    Rgb(0xc4, 0x32, 0xa8), // 13 Bright Magenta
+    Rgb(0x04, 0x7a, 0x82), // 14 Bright Cyan
+    Rgb(0x28, 0x2e, 0x3c), // 15 Bright White (deep ink for legibility on light bg)
+];
+
 /// Parses 256-color (`38;5;N` / `38:5:N`) or 24-bit TrueColor (`38;2;R;G;B` / `38:2::R:G:B`) SGR sequences.
 pub fn parse_extended_color<'a>(
     sub: &[u16],
@@ -148,11 +189,6 @@ pub fn parse_extended_color<'a>(
         }
         _ => None,
     }
-}
-
-/// Converts a standard 8-bit xterm color index (0..=255) into `Rgb` using the default `ANSI_16` palette.
-pub fn ansi_256_to_rgb(idx: u8) -> Rgb {
-    ansi_256_to_rgb_with_palette(idx, &ANSI_16)
 }
 
 /// Converts a standard 8-bit xterm color index (0..=255) into `Rgb`, using `palette` for `0..16`.
@@ -202,5 +238,41 @@ mod tests {
         assert_eq!(Rgb::parse("dracula"), Ok(Rgb(0x28, 0x2a, 0x36)));
         assert!(Rgb::parse("#zzzzzz").is_err());
         assert!(Rgb::parse("").is_err());
+    }
+
+    #[test]
+    fn light_mode_luminance_ansi_palette_and_selection_colors_are_legible() {
+        assert!(Rgb(0xF4, 0xF6, 0xFA).is_light());
+        assert!(Rgb(0xFD, 0xF6, 0xE3).is_light());
+        assert!(Rgb(0xFF, 0xFF, 0xFF).is_light());
+        assert!(!DEFAULT_BG.is_light());
+        assert!(!Rgb(0x1E, 0x1E, 0x2E).is_light());
+        assert!(!Rgb(0x28, 0x2A, 0x36).is_light());
+
+        for i in 0..8 {
+            assert_ne!(
+                ANSI_16_LIGHT[i],
+                ANSI_16_LIGHT[i + 8],
+                "ANSI_16_LIGHT[{i}] and bright ANSI_16_LIGHT[{}] must be distinct",
+                i + 8
+            );
+            assert!(
+                !ANSI_16_LIGHT[i].is_light(),
+                "ANSI_16_LIGHT[{i}] must be dark enough for contrast on light backgrounds"
+            );
+            assert!(
+                !ANSI_16_LIGHT[i + 8].is_light(),
+                "ANSI_16_LIGHT[{}] must be dark enough for contrast on light backgrounds",
+                i + 8
+            );
+        }
+
+        assert_eq!(
+            selection_colors(Rgb(0xF4, 0xF6, 0xFA)),
+            (SELECTION_FG_LIGHT, SELECTION_BG_LIGHT)
+        );
+        assert_eq!(selection_colors(DEFAULT_BG), (SELECTION_FG, SELECTION_BG));
+        assert!(!SELECTION_FG_LIGHT.is_light());
+        assert!(SELECTION_BG_LIGHT.is_light());
     }
 }

@@ -8,7 +8,7 @@ use super::{
     CELL_HAS_GRAPHEME, CELL_STRIKETHROUGH, CELL_UNDERCURL, CELL_UNDERLINE, CELL_WIDE_SPACER,
     CELL_WRAP, Cell, GraphemeOverflowStore, HyperlinkSpan, HyperlinkStore,
     MAX_GRAPHEME_CLUSTER_BYTES, MAX_GRAPHEME_ENTRIES, MAX_HYPERLINK_SPANS, MAX_HYPERLINKS,
-    MAX_SCROLLBACK_CELLS, SearchMatch, Terminal,
+    MAX_PROMPT_MARKS, MAX_SCROLLBACK_CELLS, SearchMatch, Terminal,
 };
 
 /// Maximum soft-wrapped rows traversed in each direction during plain-text/OSC 8 URL lookup.
@@ -599,17 +599,95 @@ impl Terminal {
         self.selection = None;
         if old_hist_len > 0 {
             self.advance_evicted_rows(old_hist_len);
-            let min_mono = self.scrollback_evicted_rows;
-            if let Some(ref mut saved) = self.alt_screen {
-                if let Some(ref mut store) = saved.hyperlink_store {
-                    let _ = store.evict_before_mono_row(min_mono, saved.active_hyperlink);
-                }
-                if let Some(ref mut gstore) = saved.grapheme_store {
-                    gstore.evict_before_mono_row(min_mono);
-                }
-            }
         }
         self.mark_all_dirty();
+    }
+
+    /// Records an `OSC 133;A` prompt-start monotonic row on the primary screen in a bounded
+    /// strictly ascending ring buffer (capped at `MAX_PROMPT_MARKS`, lazily allocated).
+    pub(crate) fn record_prompt_start(&mut self) {
+        if self.is_alt_screen() {
+            return;
+        }
+        self.clean_reset = false;
+        let mono_row = self.abs_to_mono_row(self.scrollback.len() + self.cursor_y);
+        let rows = self
+            .prompt_rows
+            .get_or_insert_with(|| Box::new(VecDeque::new()));
+        while rows.back().is_some_and(|&last| last >= mono_row) {
+            rows.pop_back();
+        }
+        if rows.len() >= MAX_PROMPT_MARKS {
+            rows.pop_front();
+        }
+        rows.push_back(mono_row);
+    }
+
+    /// Removes `OSC 133;A` prompt markers on the live screen (e.g. after full-screen `CSI 2 J`).
+    pub(crate) fn clear_live_prompts(&mut self) {
+        if self.is_alt_screen() {
+            return;
+        }
+        let mono_live_start = self.abs_to_mono_row(self.scrollback.len());
+        if let Some(prompts) = self.prompt_rows.as_deref_mut() {
+            while prompts.back().is_some_and(|&r| r >= mono_live_start) {
+                prompts.pop_back();
+            }
+        }
+    }
+
+    /// Jumps the viewport up to the previous `OSC 133;A` prompt start above the current
+    /// viewport top, reusing `scroll_display` and clamping to live scrollback.
+    pub fn jump_to_prev_prompt(&mut self) -> bool {
+        if self.is_alt_screen() || self.scrollback.is_empty() {
+            return false;
+        }
+        let Some(prompts) = self.prompt_rows.as_deref() else {
+            return false;
+        };
+        let top_mono = self.abs_to_mono_row(self.screen_to_abs_row(0));
+        let idx = prompts.partition_point(|&r| r < top_mono);
+        if idx == 0 {
+            return false;
+        }
+        let target_mono = prompts[idx - 1];
+        let Some(target_abs) = self.mono_to_abs_row(target_mono) else {
+            return false;
+        };
+        let hist_len = self.scrollback.len();
+        let desired_offset = hist_len.saturating_sub(target_abs).min(hist_len);
+        let delta = desired_offset as isize - self.display_offset as isize;
+        self.scroll_display(delta)
+    }
+
+    /// Jumps the viewport down to the next `OSC 133;A` prompt start below the current
+    /// viewport top (or returns to the live bottom when scrolled past the final prompt).
+    pub fn jump_to_next_prompt(&mut self) -> bool {
+        if self.is_alt_screen() || self.display_offset == 0 {
+            return false;
+        }
+        let Some(prompts) = self.prompt_rows.as_deref() else {
+            return false;
+        };
+        if prompts.is_empty() {
+            return false;
+        }
+        let top_mono = self.abs_to_mono_row(self.screen_to_abs_row(0));
+        let idx = prompts.partition_point(|&r| r <= top_mono);
+        let hist_len = self.scrollback.len();
+        let desired_offset = if let Some(&target_mono) = prompts.get(idx) {
+            let target_abs = self.mono_to_abs_row(target_mono).unwrap_or(hist_len);
+            hist_len.saturating_sub(target_abs).min(hist_len)
+        } else {
+            0
+        };
+        let delta = desired_offset as isize - self.display_offset as isize;
+        self.scroll_display(delta)
+    }
+
+    #[cfg(test)]
+    pub fn prompt_rows_len(&self) -> usize {
+        self.prompt_rows.as_deref().map_or(0, VecDeque::len)
     }
 
     pub(crate) fn shift_selection_after_eviction(&mut self, min_abs_row: usize) {
@@ -890,6 +968,25 @@ impl Terminal {
             let gevicted = gstore.evict_before_mono_row(min_mono);
             if gevicted > 0 {
                 self.grid_op_budget = self.grid_op_budget.saturating_sub(gevicted);
+            }
+        }
+        if let Some(ref mut saved) = self.alt_screen {
+            if let Some(ref mut store) = saved.hyperlink_store {
+                let sevicted = store.evict_before_mono_row(min_mono, saved.active_hyperlink);
+                if sevicted > 0 {
+                    self.grid_op_budget = self.grid_op_budget.saturating_sub(sevicted);
+                }
+            }
+            if let Some(ref mut gstore) = saved.grapheme_store {
+                let sgevicted = gstore.evict_before_mono_row(min_mono);
+                if sgevicted > 0 {
+                    self.grid_op_budget = self.grid_op_budget.saturating_sub(sgevicted);
+                }
+            }
+        }
+        if let Some(prompts) = self.prompt_rows.as_deref_mut() {
+            while prompts.front().is_some_and(|&r| r < min_mono) {
+                prompts.pop_front();
             }
         }
     }

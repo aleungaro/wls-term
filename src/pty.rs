@@ -242,6 +242,7 @@ impl Pty {
                     libc::SIGINT,
                     libc::SIGQUIT,
                     libc::SIGTERM,
+                    libc::SIGUSR1,
                     libc::SIGTSTP,
                     libc::SIGTTIN,
                     libc::SIGTTOU,
@@ -660,16 +661,26 @@ pub(crate) fn spawn_detached_sibling(
 
     // Reap intermediate child immediately (it exits right after spawning grandchild).
     // SAFETY: `mid_pid > 0` is our direct child process created above.
-    unsafe {
+    let status = unsafe {
         let mut status: libc::c_int = 0;
         loop {
             let rc = libc::waitpid(mid_pid, &mut status, 0);
-            if rc >= 0 || *libc::__errno_location() != libc::EINTR {
-                break;
+            if rc < 0 {
+                if *libc::__errno_location() == libc::EINTR {
+                    continue;
+                }
+                return Err(io::Error::last_os_error());
             }
+            break status;
         }
+    };
+    if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "detached sibling intermediate child failed (status={status})"
+        )))
     }
-    Ok(())
 }
 
 /// Decoded signal events drained from the `signalfd`.
@@ -679,9 +690,14 @@ pub(crate) struct SignalEvents {
     pub terminate: bool,
 }
 
-const HANDLED_SIGNALS: [libc::c_int; 3] = [libc::SIGUSR1, libc::SIGTERM, libc::SIGINT];
+const HANDLED_SIGNALS: [libc::c_int; 4] = [
+    libc::SIGUSR1,
+    libc::SIGHUP,
+    libc::SIGTERM,
+    libc::SIGINT,
+];
 
-/// Builds a `sigset_t` containing `SIGUSR1`, `SIGTERM`, and `SIGINT`.
+/// Builds a `sigset_t` containing `SIGUSR1`, `SIGHUP`, `SIGTERM`, and `SIGINT`.
 unsafe fn handled_signal_mask() -> io::Result<libc::sigset_t> {
     // SAFETY: Caller invokes POSIX `sigemptyset`/`sigaddset` on stack storage.
     unsafe {
@@ -698,9 +714,9 @@ unsafe fn handled_signal_mask() -> io::Result<libc::sigset_t> {
     }
 }
 
-/// Blocks `SIGUSR1` (live config reload) and `SIGTERM`/`SIGINT` (clean shutdown) on the current
-/// thread and returns a non-blocking `O_CLOEXEC` Linux `signalfd`. Restores the previous signal
-/// mask if `signalfd()` fails so signals are never left silently blocked.
+/// Blocks `SIGUSR1`/`SIGHUP` (live config reload) and `SIGTERM`/`SIGINT` (clean shutdown) on the
+/// current thread and returns a non-blocking `O_CLOEXEC` Linux `signalfd`. Restores the previous
+/// signal mask if `signalfd()` fails so signals are never left silently blocked.
 pub(crate) fn create_signal_fd() -> io::Result<OwnedFd> {
     // SAFETY: `sigemptyset`, `sigaddset`, `pthread_sigmask`, and `signalfd` operate on
     // stack-allocated `sigset_t`; `signalfd` returns a new owned FD on success (>= 0).
@@ -721,8 +737,8 @@ pub(crate) fn create_signal_fd() -> io::Result<OwnedFd> {
     }
 }
 
-/// Unblocks `SIGUSR1`, `SIGTERM`, and `SIGINT` on the current thread (used if registering
-/// the `signalfd` in the event loop fails).
+/// Unblocks `SIGUSR1`, `SIGHUP`, `SIGTERM`, and `SIGINT` on the current thread (used if
+/// registering the `signalfd` in the event loop fails).
 pub(crate) fn unblock_handled_signals() {
     // SAFETY: Stack-allocated `sigset_t` passed to `pthread_sigmask(SIG_UNBLOCK)`.
     unsafe {
@@ -733,8 +749,8 @@ pub(crate) fn unblock_handled_signals() {
 }
 
 /// Spawns `cmd` after clearing the inherited signal mask and restoring default dispositions for
-/// `SIGUSR1`/`SIGTERM`/`SIGINT` in the child via async-signal-safe `pre_exec`, so children like
-/// `xdg-open` and `fc-match` never inherit `signalfd`'s blocked signal mask.
+/// `SIGUSR1`/`SIGHUP`/`SIGTERM`/`SIGINT` in the child via async-signal-safe `pre_exec`, so
+/// children like `xdg-open` and `fc-match` never inherit `signalfd`'s blocked signal mask.
 pub(crate) fn spawn_command_unblocked_signals(
     cmd: &mut std::process::Command,
 ) -> io::Result<std::process::Child> {
@@ -758,7 +774,7 @@ pub(crate) fn spawn_command_unblocked_signals(
 }
 
 /// Drains all pending `signalfd_siginfo` records from a non-blocking `signalfd`, classifying
-/// reload (`SIGUSR1`) and clean shutdown (`SIGTERM` / `SIGINT`) events.
+/// reload (`SIGUSR1` / `SIGHUP`) and clean shutdown (`SIGTERM` / `SIGINT`) events.
 pub(crate) fn drain_signalfd(fd: BorrowedFd<'_>) -> SignalEvents {
     let mut events = SignalEvents::default();
     // SAFETY: `signalfd_siginfo` is a plain C struct read from a valid open `signalfd`.
@@ -772,7 +788,7 @@ pub(crate) fn drain_signalfd(fd: BorrowedFd<'_>) -> SignalEvents {
                 size,
             );
             if n == size as isize {
-                if info.ssi_signo == libc::SIGUSR1 as u32 {
+                if info.ssi_signo == libc::SIGUSR1 as u32 || info.ssi_signo == libc::SIGHUP as u32 {
                     events.reload = true;
                 } else if info.ssi_signo == libc::SIGTERM as u32
                     || info.ssi_signo == libc::SIGINT as u32
@@ -1362,6 +1378,13 @@ mod tests {
             let ev1 = drain_signalfd(sig_fd.as_fd());
             assert!(ev1.reload);
             assert!(!ev1.terminate);
+
+            // Deliver SIGHUP strictly to this thread where it is blocked: must reload, not terminate!
+            // SAFETY: `pthread_self()` is valid and `SIGHUP` is blocked by `create_signal_fd()`.
+            assert_eq!(unsafe { libc::pthread_kill(libc::pthread_self(), libc::SIGHUP) }, 0);
+            let ev_hup = drain_signalfd(sig_fd.as_fd());
+            assert!(ev_hup.reload);
+            assert!(!ev_hup.terminate);
 
             // Deliver SIGTERM strictly to this thread where it is blocked.
             // SAFETY: `pthread_self()` is valid and `SIGTERM` is blocked by `create_signal_fd()`.

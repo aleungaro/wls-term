@@ -36,12 +36,14 @@ jobs:
 
           CARGO_VERSION="$(awk -F'"' '/^\[package\]/{p=1} p && /^version = /{print $2; exit}' Cargo.toml)"
           PKGBUILD_VERSION="$(awk -F'=' '/^pkgver=/{print $2; exit}' extra/PKGBUILD)"
-          if [[ -z "$CARGO_VERSION" || -z "$PKGBUILD_VERSION" ]]; then
-            echo "Failed to parse version from Cargo.toml ('$CARGO_VERSION') or extra/PKGBUILD ('$PKGBUILD_VERSION')" >&2
+          SRCINFO_VERSION="$(awk -F' = ' '/^[[:space:]]*pkgver = /{print $2; exit}' extra/.SRCINFO)"
+          MAN_VERSION="$(awk -F'"' '/^\.TH WLS-TERM /{print $4; exit}' extra/wls-term.1)"
+          if [[ -z "$CARGO_VERSION" || -z "$PKGBUILD_VERSION" || -z "$SRCINFO_VERSION" ]]; then
+            echo "Failed to parse version from Cargo.toml ('$CARGO_VERSION'), extra/PKGBUILD ('$PKGBUILD_VERSION'), or extra/.SRCINFO ('$SRCINFO_VERSION')" >&2
             exit 1
           fi
-          if [[ "$CARGO_VERSION" != "$PKGBUILD_VERSION" ]]; then
-            echo "Version drift: Cargo.toml='$CARGO_VERSION' vs extra/PKGBUILD='$PKGBUILD_VERSION'" >&2
+          if [[ "$CARGO_VERSION" != "$PKGBUILD_VERSION" || "$CARGO_VERSION" != "$SRCINFO_VERSION" || "wls-term $CARGO_VERSION" != "$MAN_VERSION" ]]; then
+            echo "Version drift: Cargo.toml='$CARGO_VERSION' PKGBUILD='$PKGBUILD_VERSION' SRCINFO='$SRCINFO_VERSION' MAN='$MAN_VERSION'" >&2
             exit 1
           fi
 
@@ -83,6 +85,13 @@ jobs:
             groff \
             desktop-file-utils \
             shellcheck
+
+      - name: Audit dependencies with cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          command: check
+          arguments: --locked --all-features
+          command-arguments: advisories bans licenses sources
 
       - name: Run verification gate
         shell: bash
@@ -191,8 +200,11 @@ jobs:
           (
             cd dist
             SRC_SHA256="$(curl -fsSL "https://github.com/${{ github.repository }}/archive/refs/tags/${TAG}.tar.gz" | sha256sum | awk '{print $1}')"
+            test -n "${SRC_SHA256}"
             sed "s/^sha256sums=('SKIP')/sha256sums=('${SRC_SHA256}')/" ../extra/PKGBUILD > PKGBUILD
             sed "s/^\([[:space:]]*sha256sums = \)SKIP/\1${SRC_SHA256}/" ../extra/.SRCINFO > .SRCINFO
+            grep -q "${SRC_SHA256}" PKGBUILD
+            grep -q "${SRC_SHA256}" .SRCINFO
             sha256sum "${BIN_ARTIFACT}" "${TAR_ARTIFACT}" PKGBUILD .SRCINFO > SHA256SUMS.txt
           )
 

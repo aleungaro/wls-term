@@ -8,9 +8,10 @@ pub mod topbar;
 
 use crate::clipboard::GridPoint;
 use crate::term::color::{
-    ACCENT_COLOR, CURSOR_COLOR, CURSOR_COLOR_DARK, DEFAULT_BG, DEFAULT_FG, Rgb, SELECTION_BG,
-    SELECTION_FG,
+    ACCENT_COLOR, CURSOR_COLOR, CURSOR_COLOR_DARK, DEFAULT_BG, DEFAULT_FG, Rgb, selection_colors,
 };
+#[cfg(test)]
+use crate::term::color::{SELECTION_BG, SELECTION_FG};
 use crate::term::{Cell, CursorShape, DirtyState, SearchMatch, Terminal};
 
 use canvas::Canvas;
@@ -88,6 +89,8 @@ struct RowRenderContext<'a> {
     bold_dx: usize,
     cursor_bg: Rgb,
     cursor_text_fg: Rgb,
+    selection_fg: Rgb,
+    selection_bg: Rgb,
     cursor_visible: bool,
     visual_cursor_y: usize,
 }
@@ -140,6 +143,8 @@ pub fn render_frame_into(
         DEFAULT_FG
     };
 
+    let (selection_fg, selection_bg) = selection_colors(default_bg);
+
     let visual_cursor_y = term.cursor_y.saturating_add(term.display_offset);
     let cursor_visible =
         term.cursor_visible && term.cursor_x < term.cols && visual_cursor_y < term.rows;
@@ -162,6 +167,8 @@ pub fn render_frame_into(
         bold_dx: stroke_px.min(2),
         cursor_bg,
         cursor_text_fg,
+        selection_fg,
+        selection_bg,
         cursor_visible,
         visual_cursor_y,
     };
@@ -454,18 +461,20 @@ const fn cell_effective_colors(
     is_selected: bool,
     cursor_fg: Rgb,
     cursor_bg: Rgb,
+    selection_fg: Rgb,
+    selection_bg: Rgb,
 ) -> (Rgb, Rgb) {
     let eff_bg = if on_focused_block {
         cursor_bg
     } else if is_selected {
-        SELECTION_BG
+        selection_bg
     } else {
         cell.bg
     };
     let mut fg = if on_focused_block {
         cursor_fg
     } else if is_selected {
-        SELECTION_FG
+        selection_fg
     } else {
         cell.fg
     };
@@ -588,6 +597,8 @@ fn render_hovered_url_underline(
             is_selected,
             ctx.cursor_text_fg,
             ctx.cursor_bg,
+            ctx.selection_fg,
+            ctx.selection_bg,
         );
         canvas.fill_rect(cell_x, ul_y, span_w, ctx.stroke_px, fg);
     }
@@ -643,7 +654,7 @@ fn render_row(
     if ctx.max_visible_cols > 0 {
         let mut run_start = 0usize;
         let first_bg = if is_col_selected(0) {
-            SELECTION_BG
+            ctx.selection_bg
         } else if let Some(cell) = row_cells.first() {
             cell.bg
         } else {
@@ -652,7 +663,7 @@ fn render_row(
         let mut run_bg = first_bg;
         for col in 1..ctx.max_visible_cols {
             let bg = if is_col_selected(col) {
-                SELECTION_BG
+                ctx.selection_bg
             } else if col < row_end_col {
                 if let Some(cell) = row_cells.get(col) {
                     cell.bg
@@ -735,6 +746,8 @@ fn render_row(
             is_selected,
             ctx.cursor_text_fg,
             ctx.cursor_bg,
+            ctx.selection_fg,
+            ctx.selection_bg,
         );
 
         if has_glyph {
@@ -762,7 +775,7 @@ fn render_row(
                 } else if cell.is_wide() && col + 1 < col_limit {
                     let spacer_selected = is_col_selected(col + 1);
                     let spacer_bg = if spacer_selected {
-                        SELECTION_BG
+                        ctx.selection_bg
                     } else {
                         row_cells[col + 1].bg
                     };
@@ -1836,6 +1849,52 @@ mod tests {
         assert!(
             count_color_in_rect(&canvas, cell_w * 4, 0, cell_w, cell_h, DEFAULT_BG) > 0,
             "URL hint badge must paint legible foreground glyph pixels"
+        );
+    }
+
+    #[test]
+    fn light_background_selection_uses_light_selection_palette() {
+        use crate::clipboard::Selection;
+        use crate::term::color::{SELECTION_BG_LIGHT, SELECTION_FG_LIGHT};
+
+        let mut font = FontRenderer::new(15.0).expect("load system font");
+        let cell_w = font.cell_width;
+        let cell_h = font.cell_height;
+        let width = cell_w * 10;
+        let height = cell_h * 2;
+        let mut raw = vec![0u8; width * height * 4];
+        let mut canvas = Canvas::new(&mut raw, width, height);
+
+        let light_bg = Rgb(0xF4, 0xF6, 0xFA);
+        let dark_fg = Rgb(0x1E, 0x24, 0x30);
+        let mut term = Terminal::with_config(10, 2, dark_fg, light_bg, 10);
+        term.cursor_visible = false;
+        feed(&mut term, b"\x1b[4mhello\x1b[0m");
+        term.set_selection(Some(Selection::range(
+            GridPoint { abs_row: 0, col: 0 },
+            GridPoint { abs_row: 0, col: 3 },
+        )));
+
+        let mut params = make_params(&term, DirtyState::all());
+        params.show_topbar = false;
+        params.padding_logical = 0;
+        render_frame(&mut canvas, &mut font, params);
+
+        // Selected cells use SELECTION_BG_LIGHT and SELECTION_FG_LIGHT underline/glyphs, not dark SELECTION_BG.
+        assert!(
+            count_color_in_rect(&canvas, 0, 0, cell_w * 4, cell_h, SELECTION_BG_LIGHT) > cell_w * 4,
+            "selected cells on light bg must paint SELECTION_BG_LIGHT"
+        );
+        assert_eq!(
+            count_color_in_rect(&canvas, 0, 0, cell_w * 4, cell_h, SELECTION_BG),
+            0,
+            "selected cells on light bg must not paint dark SELECTION_BG"
+        );
+        let ul_y = cell_h.saturating_sub(2);
+        assert_eq!(
+            count_color_in_rect(&canvas, 0, ul_y, cell_w, 1, SELECTION_FG_LIGHT),
+            cell_w,
+            "selected underline on light bg must use SELECTION_FG_LIGHT"
         );
     }
 }

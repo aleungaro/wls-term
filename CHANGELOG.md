@@ -2,6 +2,23 @@
 
 Notable highlights for each release of **wls-term** (formerly `niri-term`).
 
+## v1.19.0 (2026-12-29)
+- **Critical Reliability & Safety Fixes:**
+  - Fixed Wayland flush retry exhaustion render deadlock: `wayland_flush_needed` is never cleared while `conn.flush()` still returns `WouldBlock`; when the `dup_fd` write source hits the 64-retry anti-spin cap (or fallback), it transitions cleanly to a slow capped backoff timer (`16ms → 64ms → 250ms`) until `Flushed` or fatal `Failed`.
+  - Fixed `O(N²)` UTF-8 re-validation on non-UTF-8 `~/.XCompose` files: validates once with `std::str::from_utf8()`, trims at most 3 trailing incomplete UTF-8 bytes from the 64 KiB cap, and decodes interior invalid UTF-8 in `O(N)` via `String::from_utf8_lossy()` without discarding valid compose mappings after the bad byte.
+  - Made `App::write_pty()` atomic at the queue cap (`data.len() <= available`), dropping an entire sequence with a rate-limited `log_warn!` instead of slicing escape/SGR-mouse/UTF-8 sequences mid-stream.
+  - Fixed stale incremental search state after resize, zoom, scale change, or scrollback shrink by marking `search.dirty = true` in `update_grid_geometry()` and `reload_config()` and recomputing at the start of `step_search_match()`.
+  - Moved saved alt-screen primary `hyperlink_store` and `grapheme_store` eviction into `Terminal::advance_evicted_rows()` so `set_max_scrollback()` while on the alternate screen evicts stale scrollback metadata too.
+  - Checked `waitpid(mid_pid)` exit status (`WIFEXITED && WEXITSTATUS == 0`) in `spawn_detached_sibling()` so grandchild fork failures return `Err`.
+  - Aligned `.github/workflows/release.yml` with `ci.yml` (added `.SRCINFO` and `wls-term.1` version parity checks, `cargo-deny`, and post-`sed` `SRC_SHA256` verification on `PKGBUILD` and `.SRCINFO`).
+- **Suite Theme Cohesion, Reload Ergonomics & Cross-Suite Urgency:**
+  - Auto-loads optional `~/.config/wls/theme.conf` (or `$XDG_CONFIG_HOME/wls/theme.conf`) before user config so `wls-theme dark|light` works out of the box, with unified theme parsing (case-insensitive keys, warn+ignore unknown suite tokens, whitespace-preceded inline `#` comments keeping `#RRGGBB`/`#RRGGBBAA`).
+  - Added automatic light-mode readability: when resolved `background` has relative luminance `> 0.5`, unconfigured `ANSI_16` entries switch to a high-contrast Catppuccin Latte-style `ANSI_16_LIGHT` palette and text selection switches to `SELECTION_BG_LIGHT`/`SELECTION_FG_LIGHT`.
+  - Added `SIGHUP` to `signalfd` as live config reload alongside `SIGUSR1` (so `pkill -HUP wls-term` reloads safely instead of killing open shells, while resetting/unblocking `SIGHUP` in child `pre_exec`), and reused warm `FontRenderer` caches on color-only reloads when font path/env did not change.
+  - Wired end-to-end unfocused `BEL → xdg-activation-v1` urgency using `ActivationState`, so unfocused terminal bells mark windows urgent in `wls-wm` and light the urgent badge in `wls-topbar`.
+- **Semantic Prompt Navigation (`OSC 133`):**
+  - Tracks `OSC 133;A` prompt-start monotonic rows in a lazily boxed bounded ring buffer (capped at `2048` entries, preserving `size_of::<Cell>() == 12`, `size_of::<Terminal>() <= 680`, and `size_of::<RasterizedGlyph>() == 24`) and binds `Ctrl+Shift+Up` / `Ctrl+Shift+Down` to jump between prompts cleanly on the primary screen.
+
 ## v1.18.0 (2026-12-27)
 - **Suite Harmony, Smart SSD Topbar & Shared Theme (`theme = <path>`):**
   - Aligned default dark palette (`#14171E` bg / `#DCE3F0` fg / `#7FC8FF` accent), unified case-insensitive boolean parsing (`true|false|on|off|yes|no|1|0`), `-v`/`-V`/`--version`, `--check-config`, `$WLS_TERM_CONFIG`, and `~/.config/wls-term/config[.conf]` fallback across the `wls` suite.

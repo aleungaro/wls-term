@@ -40,16 +40,8 @@ impl DeadKeyComposer {
                 if file.metadata().map(|m| m.is_file()).unwrap_or(false) {
                     let mut bytes = Vec::new();
                     if file.take(65_536).read_to_end(&mut bytes).is_ok() {
-                        while !bytes.is_empty() && std::str::from_utf8(&bytes).is_err() {
-                            if bytes.len() <= 4 {
-                                bytes.clear();
-                                break;
-                            }
-                            bytes.pop();
-                        }
-                        if let Ok(text) = std::str::from_utf8(&bytes) {
-                            overrides = Self::parse_xcompose(text);
-                        }
+                        let text = decode_xcompose_bytes(&bytes);
+                        overrides = Self::parse_xcompose(&text);
                     }
                 }
             }
@@ -145,6 +137,23 @@ impl DeadKeyComposer {
             return ComposeResult::Consumed;
         }
         ComposeResult::PassThrough
+    }
+}
+
+fn decode_xcompose_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => std::borrow::Cow::Borrowed(text),
+        Err(err) => {
+            if err.error_len().is_none() {
+                let valid_len = err.valid_up_to();
+                if bytes.len().saturating_sub(valid_len) <= 3 {
+                    if let Ok(prefix) = std::str::from_utf8(&bytes[..valid_len]) {
+                        return std::borrow::Cow::Borrowed(prefix);
+                    }
+                }
+            }
+            String::from_utf8_lossy(bytes)
+        }
     }
 }
 
@@ -328,6 +337,8 @@ pub enum KeyAction {
     ToggleSearch,
     SpawnSibling,
     ToggleUrlHints,
+    JumpPrevPrompt,
+    JumpNextPrompt,
     None,
 }
 
@@ -373,6 +384,8 @@ pub fn translate_key(
             Keysym::plus | Keysym::equal => return KeyAction::ZoomFont(1.0),
             Keysym::underscore | Keysym::minus => return KeyAction::ZoomFont(-1.0),
             Keysym::parenright | Keysym::_0 => return KeyAction::ResetFont,
+            Keysym::Up | Keysym::KP_Up if !is_alt_screen => return KeyAction::JumpPrevPrompt,
+            Keysym::Down | Keysym::KP_Down if !is_alt_screen => return KeyAction::JumpNextPrompt,
             _ => {}
         }
     }
@@ -1541,6 +1554,75 @@ include \"%S/en_US.UTF-8/Compose\"
         assert_eq!(
             composer.feed(Keysym::space, none),
             ComposeResult::Composed("'".to_string())
+        );
+    }
+
+    #[test]
+    fn xcompose_decoding_handles_truncated_utf8_tail_and_interior_non_utf8_in_linear_time() {
+        // 1) Valid UTF-8 stays borrowed (zero-copy).
+        let valid = b"<dead_acute> <c> : \"\xc3\xa7\"\n";
+        let decoded_valid = decode_xcompose_bytes(valid);
+        assert!(matches!(decoded_valid, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(decoded_valid.as_ref(), "<dead_acute> <c> : \"ç\"\n");
+
+        // 2) Truncated 64 KiB cap mid-codepoint (incomplete trailing UTF-8 bytes) trims <= 3 bytes cleanly.
+        let mut truncated = b"<dead_acute> <c> : \"\xc3\xa7\"\n# ".to_vec();
+        truncated.extend_from_slice(&[0xE2, 0x82]); // incomplete 3-byte '€'
+        let decoded_trunc = decode_xcompose_bytes(&truncated);
+        assert!(matches!(decoded_trunc, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(decoded_trunc.as_ref(), "<dead_acute> <c> : \"ç\"\n# ");
+
+        // 3) Interior ISO-8859-1 byte (0xE9) decodes in O(N) without discarding rules after it.
+        let mut latin1 = Vec::with_capacity(65_536);
+        latin1.extend_from_slice(b"# caf\xe9 comment\n");
+        latin1.extend_from_slice(b"<dead_acute> <c> : \"\xc3\xa7\"\n");
+        while latin1.len() + 64 < 65_536 {
+            latin1.extend_from_slice(b"# padding line with latin1 \xe9\xe7\xf3\n");
+        }
+        latin1.extend_from_slice(b"<dead_acute> <C> : \"\xc3\x87\"\n");
+        let decoded_latin1 = decode_xcompose_bytes(&latin1);
+        let parsed = DeadKeyComposer::parse_xcompose(&decoded_latin1);
+        assert_eq!(
+            parsed.get(&(Keysym::dead_acute.raw(), Keysym::c.raw())).map(String::as_str),
+            Some("ç")
+        );
+        assert_eq!(
+            parsed.get(&(Keysym::dead_acute.raw(), Keysym::C.raw())).map(String::as_str),
+            Some("Ç")
+        );
+    }
+
+    #[test]
+    fn ctrl_shift_up_down_jump_prompts_on_primary_and_forward_on_alt_screen() {
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            translate_key(&key(Keysym::Up), ctrl_shift, false, false, 0, 0),
+            KeyAction::JumpPrevPrompt
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::Down), ctrl_shift, false, false, 0, 0),
+            KeyAction::JumpNextPrompt
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::KP_Up), ctrl_shift, false, false, 0, 0),
+            KeyAction::JumpPrevPrompt
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::KP_Down), ctrl_shift, false, false, 0, 0),
+            KeyAction::JumpNextPrompt
+        );
+        // On alt-screen, Ctrl+Shift+Up/Down forward CSI-modified arrows to the TUI.
+        assert_eq!(
+            translate_key(&key(Keysym::Up), ctrl_shift, false, true, 0, 0),
+            KeyAction::SendBytes(b"\x1b[1;6A".to_vec())
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::Down), ctrl_shift, false, true, 0, 0),
+            KeyAction::SendBytes(b"\x1b[1;6B".to_vec())
         );
     }
 }

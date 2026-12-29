@@ -45,6 +45,9 @@ pub(crate) const MAX_GRAPHEME_ENTRIES: usize = 8192;
 /// Maximum UTF-8 byte length stored for a single cell's multi-codepoint grapheme cluster.
 pub(crate) const MAX_GRAPHEME_CLUSTER_BYTES: usize = 64;
 
+/// Maximum `OSC 133;A` prompt-start monotonic row markers retained per terminal.
+pub(crate) const MAX_PROMPT_MARKS: usize = 2048;
+
 /// Lazily boxed sparse overflow store for multi-codepoint grapheme clusters (combining marks,
 /// ZWJ emoji, skin-tone modifiers, regional flags, variation selectors) keeping
 /// `size_of::<Cell>() == 12` and allocating zero bytes on pure ASCII/single-codepoint text.
@@ -482,7 +485,7 @@ pub struct Terminal {
     pub osc_title: Option<String>,
     pub(crate) osc_cwd: Option<Box<String>>,
     pub pending_reply: Vec<u8>,
-    pub pending_clipboard: Option<String>,
+    pub pending_clipboard: Option<Box<String>>,
     pub osc52_enabled: bool,
     pub bell_rung: bool,
     pub selection: Option<Selection>,
@@ -518,6 +521,7 @@ pub struct Terminal {
     pub(crate) hyperlink_max_cell_key: u64,
     pub(crate) hyperlink_store: Option<Box<HyperlinkStore>>,
     pub(crate) grapheme_store: Option<Box<GraphemeOverflowStore>>,
+    pub(crate) prompt_rows: Option<Box<VecDeque<u64>>>,
     dirty_rows: [u64; 4],
     all_dirty: bool,
     alt_screen: Option<Box<SavedScreen>>,
@@ -621,6 +625,7 @@ impl Terminal {
             hyperlink_max_cell_key: 0,
             hyperlink_store: None,
             grapheme_store: None,
+            prompt_rows: None,
             dirty_rows: [0; 4],
             all_dirty: true,
             alt_screen: None,
@@ -966,6 +971,7 @@ impl Terminal {
         self.hyperlink_max_cell_key = 0;
         self.hyperlink_store = None;
         self.grapheme_store = None;
+        self.prompt_rows = None;
         self.dirty_rows = [0; 4];
         self.clean_reset = true;
         self.mark_all_dirty();
@@ -1019,7 +1025,7 @@ impl Terminal {
     }
 
     pub fn take_pending_clipboard(&mut self) -> Option<String> {
-        self.pending_clipboard.take()
+        self.pending_clipboard.take().map(|b| *b)
     }
 
     pub fn set_selection(&mut self, selection: Option<Selection>) {

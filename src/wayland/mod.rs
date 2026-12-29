@@ -15,6 +15,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
+    activation::{ActivationState, RequestData},
     compositor::{CompositorState, FrameCallbackData, Region},
     output::OutputState,
     reexports::{
@@ -103,6 +104,8 @@ const MAX_URL_REAP_ATTEMPTS: u8 = 8;
 const MAX_URL_HINTS: usize = 128;
 const RETIRED_CLEANUP_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_RETIRED_CLEANUP_ATTEMPTS: u8 = 8;
+const WAYLAND_FLUSH_BACKOFF_STEPS_MS: [u64; 3] = [16, 64, 250];
+const PTY_DROP_WARN_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Maximum bytes drained from the PTY per calloop dispatch so output floods cannot starve input or vsync.
 const MAX_PTY_READ_BYTES: usize = 256 * 1024;
@@ -651,6 +654,33 @@ pub(crate) fn flush_wayland_with_flag(conn: &Connection, flush_needed: &Cell<boo
     }
 }
 
+/// Computes the next backoff timer action for a Wayland flush retry without ever clearing
+/// `wayland_flush_needed` while `conn.flush()` still returns `WouldBlock` (`16ms -> 64ms -> 250ms`).
+fn next_wayland_flush_backoff(status: FlushStatus, step: &mut u8) -> TimeoutAction {
+    match status {
+        FlushStatus::Flushed | FlushStatus::Failed => TimeoutAction::Drop,
+        FlushStatus::WouldBlock => {
+            let max_idx = WAYLAND_FLUSH_BACKOFF_STEPS_MS.len() - 1;
+            let idx = (*step as usize).min(max_idx);
+            *step = step.saturating_add(1).min(max_idx as u8);
+            TimeoutAction::ToDuration(Duration::from_millis(WAYLAND_FLUSH_BACKOFF_STEPS_MS[idx]))
+        }
+    }
+}
+
+/// Atomically enqueues `data` into `queue` only if the entire slice fits within `max_queue`.
+/// Returns `false` (dropping the entire sequence) rather than writing a torn prefix of an
+/// escape/SGR-mouse/UTF-8 sequence.
+fn enqueue_pty_atomic(queue: &mut VecDeque<u8>, max_queue: usize, data: &[u8]) -> bool {
+    let available = max_queue.saturating_sub(queue.len());
+    if data.len() <= available {
+        queue.extend(data);
+        true
+    } else {
+        false
+    }
+}
+
 /// Lazy scrollback/live search state (allocated only while `Ctrl+Shift+F` search is active).
 #[derive(Default)]
 pub(crate) struct SearchState {
@@ -658,6 +688,52 @@ pub(crate) struct SearchState {
     pub matches: Vec<SearchMatch>,
     pub active_idx: usize,
     pub dirty: bool,
+}
+
+impl SearchState {
+    pub(crate) fn recompute_with_term(
+        &mut self,
+        term: &mut Terminal,
+        jump_to_match: bool,
+    ) -> bool {
+        self.dirty = false;
+        if self.query.is_empty() {
+            let had_matches = !self.matches.is_empty();
+            self.matches.clear();
+            self.active_idx = 0;
+            return had_matches;
+        }
+        self.matches = term.search_text(&self.query, MAX_SEARCH_MATCHES);
+        if self.matches.is_empty() {
+            self.active_idx = 0;
+        } else if jump_to_match {
+            // Default to the bottom-most (most recent) match on incremental query edits.
+            self.active_idx = self.matches.len() - 1;
+            let row = self.matches[self.active_idx].abs_row;
+            term.scroll_to_abs_row(row);
+        } else if self.active_idx >= self.matches.len() {
+            self.active_idx = self.matches.len() - 1;
+        }
+        true
+    }
+
+    pub(crate) fn step_with_term(&mut self, term: &mut Terminal, forward: bool) -> bool {
+        if self.dirty {
+            self.recompute_with_term(term, false);
+        }
+        if self.matches.is_empty() {
+            return false;
+        }
+        let len = self.matches.len();
+        self.active_idx = if forward {
+            (self.active_idx + 1) % len
+        } else {
+            (self.active_idx + len - 1) % len
+        };
+        let row = self.matches[self.active_idx].abs_row;
+        term.scroll_to_abs_row(row);
+        true
+    }
 }
 
 const MAX_SEARCH_QUERY_CHARS: usize = 128;
@@ -675,6 +751,8 @@ pub struct App {
     pub(crate) fractional_scale: FractionalScaleState,
     pub(crate) text_input: TextInputState,
     pub(crate) cursor_shape_manager: Option<CursorShapeManager>,
+    pub(crate) activation: Option<ActivationState>,
+    pub(crate) app_id: String,
     pub(crate) clipboard: WaylandClipboard,
     pub(crate) pointer_state: PointerState,
     pub(crate) last_serial: u32,
@@ -726,6 +804,7 @@ pub struct App {
     pub(crate) shm_exhausted_logged: bool,
     pub(crate) wayland_flush_needed: Rc<Cell<bool>>,
     pub(crate) wayland_flush_armed: bool,
+    pub(crate) wayland_flush_token: Option<RegistrationToken>,
     pub(crate) keyboard: Option<wl_keyboard::WlKeyboard>,
     pub(crate) keyboard_seat: Option<wl_seat::WlSeat>,
     pub(crate) pointer_seat: Option<wl_seat::WlSeat>,
@@ -739,6 +818,7 @@ pub struct App {
     pub(crate) parser: BoundedVteParser,
     pub(crate) pty: Pty,
     pub(crate) pty_write_queue: VecDeque<u8>,
+    pub(crate) last_pty_drop_warn: Option<Instant>,
     pub(crate) pty_token: RegistrationToken,
     pub(crate) pty_interest: Rc<Cell<Interest>>,
     pub(crate) topbar: TopbarTracker,
@@ -747,6 +827,7 @@ pub struct App {
     pub(crate) last_proc_poll: Option<Instant>,
 
     pub(crate) bell_active: bool,
+    pub(crate) bell_activation_pending: bool,
     pub(crate) bell_timer_token: Option<RegistrationToken>,
     pub(crate) sync_timed_out: bool,
     pub(crate) sync_timer_token: Option<RegistrationToken>,
@@ -768,12 +849,43 @@ impl Drop for App {
 }
 
 impl App {
+    /// Arms a slow capped backoff timer (`16ms -> 64ms -> 250ms`) to retry Wayland flushes
+    /// without clearing `wayland_flush_needed` while `conn.flush()` still returns `WouldBlock`.
+    fn arm_wayland_flush_backoff_timer(&mut self) {
+        if let Some(old) = self.wayland_flush_token.take() {
+            self.loop_handle.remove(old);
+        }
+        let mut step = 1u8;
+        if let Ok(tok) = self.loop_handle.insert_source(
+            Timer::from_duration(Duration::from_millis(WAYLAND_FLUSH_BACKOFF_STEPS_MS[0])),
+            move |_instant, _, app| {
+                let status = flush_wayland_with_flag(&app.conn, &app.wayland_flush_needed);
+                let action = next_wayland_flush_backoff(status, &mut step);
+                if matches!(action, TimeoutAction::Drop) {
+                    app.wayland_flush_armed = false;
+                    app.wayland_flush_token = None;
+                }
+                action
+            },
+        ) {
+            self.wayland_flush_armed = true;
+            self.wayland_flush_token = Some(tok);
+        } else {
+            self.wayland_flush_armed = false;
+        }
+    }
+
     /// Flushes outbound Wayland requests, arming an on-demand `Interest::WRITE` source on a
-    /// duplicated socket FD if the socket send buffer returns `WouldBlock` (auto-removed once
-    /// drained so idle wakeups stay strictly `0.0/sec`).
+    /// duplicated socket FD if the socket send buffer returns `WouldBlock` (transitioning to a
+    /// slow capped backoff timer `16ms -> 64ms -> 250ms` if `WouldBlock` spins, and auto-removing
+    /// once drained so idle wakeups stay strictly `0.0/sec`).
     pub(crate) fn flush_wayland(&mut self) {
         if flush_wayland_with_flag(&self.conn, &self.wayland_flush_needed) != FlushStatus::WouldBlock
         {
+            if let Some(tok) = self.wayland_flush_token.take() {
+                self.loop_handle.remove(tok);
+            }
+            self.wayland_flush_armed = false;
             return;
         }
         if self.wayland_flush_armed {
@@ -782,39 +894,43 @@ impl App {
         match self.conn.as_fd().try_clone_to_owned() {
             Ok(dup_fd) => {
                 let mut consecutive_wouldblock = 0u8;
-                if self
-                    .loop_handle
-                    .insert_source(
-                        Generic::new(dup_fd, Interest::WRITE, Mode::Level),
-                        move |readiness, _fd, app| {
-                            if readiness.error {
-                                app.wayland_flush_armed = false;
-                                app.wayland_flush_needed.set(false);
-                                return Ok(PostAction::Remove);
-                            }
+                if let Ok(tok) = self.loop_handle.insert_source(
+                    Generic::new(dup_fd, Interest::WRITE, Mode::Level),
+                    move |readiness, _fd, app| {
+                        if readiness.error {
+                            app.wayland_flush_armed = false;
+                            app.wayland_flush_token = None;
                             if flush_wayland_with_flag(&app.conn, &app.wayland_flush_needed)
                                 == FlushStatus::WouldBlock
                             {
-                                consecutive_wouldblock = consecutive_wouldblock.saturating_add(1);
-                                if consecutive_wouldblock >= 64 {
-                                    app.wayland_flush_armed = false;
-                                    app.wayland_flush_needed.set(false);
-                                    crate::log_warn!(
-                                        "Wayland flush write source hit retry cap; disarming"
-                                    );
-                                    Ok(PostAction::Remove)
-                                } else {
-                                    Ok(PostAction::Continue)
-                                }
-                            } else {
-                                app.wayland_flush_armed = false;
-                                Ok(PostAction::Remove)
+                                app.arm_wayland_flush_backoff_timer();
                             }
-                        },
-                    )
-                    .is_ok()
-                {
+                            return Ok(PostAction::Remove);
+                        }
+                        if flush_wayland_with_flag(&app.conn, &app.wayland_flush_needed)
+                            == FlushStatus::WouldBlock
+                        {
+                            consecutive_wouldblock = consecutive_wouldblock.saturating_add(1);
+                            if consecutive_wouldblock >= 64 {
+                                app.wayland_flush_armed = false;
+                                app.wayland_flush_token = None;
+                                crate::log_warn!(
+                                    "Wayland flush write source hit retry cap; switching to backoff timer"
+                                );
+                                app.arm_wayland_flush_backoff_timer();
+                                Ok(PostAction::Remove)
+                            } else {
+                                Ok(PostAction::Continue)
+                            }
+                        } else {
+                            app.wayland_flush_armed = false;
+                            app.wayland_flush_token = None;
+                            Ok(PostAction::Remove)
+                        }
+                    },
+                ) {
                     self.wayland_flush_armed = true;
+                    self.wayland_flush_token = Some(tok);
                     return;
                 }
             }
@@ -823,30 +939,7 @@ impl App {
             }
         }
 
-        // Bounded fallback retry if epoll registration of a duplicated fd failed.
-        let mut retries_left = 16u8;
-        if self
-            .loop_handle
-            .insert_source(
-                Timer::from_duration(Duration::from_millis(4)),
-                move |_instant, _, app| {
-                    if flush_wayland_with_flag(&app.conn, &app.wayland_flush_needed)
-                        != FlushStatus::WouldBlock
-                        || retries_left == 0
-                    {
-                        app.wayland_flush_armed = false;
-                        app.wayland_flush_needed.set(false);
-                        TimeoutAction::Drop
-                    } else {
-                        retries_left -= 1;
-                        TimeoutAction::ToDuration(Duration::from_millis(4))
-                    }
-                },
-            )
-            .is_ok()
-        {
-            self.wayland_flush_armed = true;
-        }
+        self.arm_wayland_flush_backoff_timer();
     }
 
     pub fn initial_grid_size(
@@ -1263,6 +1356,21 @@ impl App {
             self.dirty_topbar = true;
             self.dirty = true;
         }
+        if !self.focused && !self.bell_activation_pending {
+            if let Some(ref activation) = self.activation {
+                activation.request_token(
+                    &self.qh,
+                    RequestData {
+                        app_id: Some(self.app_id.clone()),
+                        seat_and_serial: None,
+                        surface: Some(self.window.wl_surface().clone()),
+                        udata: (),
+                    },
+                );
+                self.bell_activation_pending = true;
+                self.flush_wayland();
+            }
+        }
         if let Some(old) = self.bell_timer_token.take() {
             self.loop_handle.remove(old);
         }
@@ -1302,10 +1410,19 @@ impl App {
             }
         }
         if !data.is_empty() {
-            let available = MAX_PTY_WRITE_QUEUE.saturating_sub(self.pty_write_queue.len());
-            if available > 0 {
-                self.pty_write_queue
-                    .extend(&data[..data.len().min(available)]);
+            if !enqueue_pty_atomic(&mut self.pty_write_queue, MAX_PTY_WRITE_QUEUE, data) {
+                let now = Instant::now();
+                if self
+                    .last_pty_drop_warn
+                    .is_none_or(|prev| now.saturating_duration_since(prev) >= PTY_DROP_WARN_INTERVAL)
+                {
+                    self.last_pty_drop_warn = Some(now);
+                    crate::log_warn!(
+                        "PTY write queue full ({} bytes queued); dropped {}-byte sequence to avoid torn input",
+                        self.pty_write_queue.len(),
+                        data.len()
+                    );
+                }
             }
             self.sync_pty_write_interest();
         }
@@ -1462,6 +1579,9 @@ impl App {
 
         if cols != self.term.cols || rows != self.term.rows {
             self.term.resize(cols, rows);
+            if let Some(ref mut st) = self.search {
+                st.dirty = true;
+            }
         }
         let pty_cols = self.term.cols.min(u16::MAX as usize) as u16;
         let pty_rows = self.term.rows.min(u16::MAX as usize) as u16;
@@ -1690,24 +1810,32 @@ impl App {
         let mut cfg = match load_config_file(self.config_path.as_deref()) {
             Ok(cfg) => cfg,
             Err(err) => {
-                crate::log_error!("SIGUSR1 config reload failed (keeping current config): {err}");
+                crate::log_error!("config reload failed (keeping current config): {err}");
                 return;
             }
         };
         // Re-apply CLI overrides so flags like `--no-osc52` and `--no-topbar` are never clobbered.
         self.cli_overrides.apply_to(&mut cfg);
 
-        // Load and validate the font BEFORE mutating any terminal or App state (100% atomic rollback).
-        let mut next_font = match FontRenderer::with_font(cfg.font_size, cfg.font_path.as_deref()) {
-            Ok(font) => font,
-            Err(err) => {
-                crate::log_error!("SIGUSR1 font reload failed (keeping current config): {err}");
-                return;
-            }
+        // Reuse the warm `FontRenderer` on color/size-only reloads (e.g. `wls-theme`) when the
+        // resolved font source path/env did not change; validate new fonts before mutating state.
+        let replacement_font = if self.font.matches_source(cfg.font_path.as_deref()) {
+            None
+        } else {
+            let mut next_font = match FontRenderer::with_font(cfg.font_size, cfg.font_path.as_deref())
+            {
+                Ok(font) => font,
+                Err(err) => {
+                    crate::log_error!("font reload failed (keeping current config): {err}");
+                    return;
+                }
+            };
+            next_font.set_scale_120(self.scale_120);
+            Some(next_font)
         };
-        next_font.set_scale_120(self.scale_120);
 
         let prev_show_topbar = self.show_topbar;
+        let prev_default_font_px = self.default_font_px;
         self.term.set_default_colors(cfg.foreground, cfg.background);
         self.term.set_palette(cfg.palette);
         self.term.set_cursor_color(cfg.cursor_color);
@@ -1718,6 +1846,9 @@ impl App {
         });
         self.term.set_osc52_enabled(cfg.osc52);
         self.term.set_max_scrollback(cfg.scrollback_lines);
+        if let Some(ref mut st) = self.search {
+            st.dirty = true;
+        }
         self.padding_logical = cfg.padding_logical;
         self.default_font_px = cfg.font_size;
         self.topbar_mode = cfg.topbar;
@@ -1727,43 +1858,26 @@ impl App {
         self.theme_accent = cfg.theme_accent;
         self.theme_muted = cfg.theme_muted;
         self.theme_border = cfg.theme_border;
-        self.font = next_font;
+        if let Some(next_font) = replacement_font {
+            self.font = next_font;
+        } else if (cfg.font_size - prev_default_font_px).abs() > 0.1 {
+            let _ = self.font.set_base_px(cfg.font_size);
+        }
 
         self.update_grid_geometry();
         if !prev_show_topbar && self.show_topbar {
             self.refresh_foreground_command(true);
         }
-        crate::log_info!("reloaded configuration via SIGUSR1");
+        crate::log_info!("reloaded configuration");
     }
 
     fn recompute_search(&mut self, jump_to_match: bool) {
         let Some(ref mut state) = self.search else {
             return;
         };
-        state.dirty = false;
-        if state.query.is_empty() {
-            let had_matches = !state.matches.is_empty();
-            state.matches.clear();
-            state.active_idx = 0;
-            if had_matches {
-                self.force_full_redraw = true;
-            }
-            self.dirty_topbar = true;
-            self.dirty = true;
-            return;
+        if state.recompute_with_term(&mut self.term, jump_to_match) {
+            self.force_full_redraw = true;
         }
-        state.matches = self.term.search_text(&state.query, MAX_SEARCH_MATCHES);
-        if state.matches.is_empty() {
-            state.active_idx = 0;
-        } else if jump_to_match {
-            // Default to the bottom-most (most recent) match on incremental query edits.
-            state.active_idx = state.matches.len() - 1;
-            let row = state.matches[state.active_idx].abs_row;
-            self.term.scroll_to_abs_row(row);
-        } else if state.active_idx >= state.matches.len() {
-            state.active_idx = state.matches.len() - 1;
-        }
-        self.force_full_redraw = true;
         self.dirty_topbar = true;
         self.dirty = true;
     }
@@ -1772,20 +1886,11 @@ impl App {
         let Some(ref mut state) = self.search else {
             return;
         };
-        if state.matches.is_empty() {
-            return;
+        if state.step_with_term(&mut self.term, forward) {
+            self.force_full_redraw = true;
+            self.dirty_topbar = true;
+            self.dirty = true;
         }
-        let len = state.matches.len();
-        state.active_idx = if forward {
-            (state.active_idx + 1) % len
-        } else {
-            (state.active_idx + len - 1) % len
-        };
-        let row = state.matches[state.active_idx].abs_row;
-        self.term.scroll_to_abs_row(row);
-        self.force_full_redraw = true;
-        self.dirty_topbar = true;
-        self.dirty = true;
     }
 
     fn handle_search_key(&mut self, event: &KeyEvent) -> bool {
@@ -1990,6 +2095,24 @@ impl App {
             }
             KeyAction::ToggleUrlHints => {
                 self.toggle_url_hints();
+            }
+            KeyAction::JumpPrevPrompt => {
+                if self.term.jump_to_prev_prompt() {
+                    self.dirty_topbar = true;
+                    self.dirty = true;
+                    if self.hovered_url.is_some() {
+                        self.refresh_hovered_url();
+                    }
+                }
+            }
+            KeyAction::JumpNextPrompt => {
+                if self.term.jump_to_next_prompt() {
+                    self.dirty_topbar = true;
+                    self.dirty = true;
+                    if self.hovered_url.is_some() {
+                        self.refresh_hovered_url();
+                    }
+                }
             }
             KeyAction::None => {}
         }
@@ -3186,5 +3309,107 @@ mod tests {
         assert!(!cfg.osc52);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wayland_flush_backoff_caps_at_250ms_and_never_drops_on_wouldblock() {
+        let mut step = 0u8;
+        assert!(matches!(
+            next_wayland_flush_backoff(FlushStatus::WouldBlock, &mut step),
+            TimeoutAction::ToDuration(d) if d == Duration::from_millis(16)
+        ));
+        assert!(matches!(
+            next_wayland_flush_backoff(FlushStatus::WouldBlock, &mut step),
+            TimeoutAction::ToDuration(d) if d == Duration::from_millis(64)
+        ));
+        assert!(matches!(
+            next_wayland_flush_backoff(FlushStatus::WouldBlock, &mut step),
+            TimeoutAction::ToDuration(d) if d == Duration::from_millis(250)
+        ));
+        // Repeated WouldBlock stays capped at 250 ms indefinitely (never silently drops).
+        for _ in 0..10 {
+            assert!(matches!(
+                next_wayland_flush_backoff(FlushStatus::WouldBlock, &mut step),
+                TimeoutAction::ToDuration(d) if d == Duration::from_millis(250)
+            ));
+        }
+        assert!(matches!(
+            next_wayland_flush_backoff(FlushStatus::Flushed, &mut step),
+            TimeoutAction::Drop
+        ));
+        assert!(matches!(
+            next_wayland_flush_backoff(FlushStatus::Failed, &mut step),
+            TimeoutAction::Drop
+        ));
+    }
+
+    #[test]
+    fn write_pty_atomic_enqueue_never_slices_escape_or_utf8_sequences() {
+        let mut queue = VecDeque::new();
+        let cap = 16usize;
+
+        assert!(enqueue_pty_atomic(&mut queue, cap, b"123456789012")); // 12/16 used, 4 left
+        assert_eq!(queue.len(), 12);
+
+        // SGR mouse escape sequence (11 bytes) does NOT fit in 4 remaining bytes -> dropped atomically.
+        assert!(!enqueue_pty_atomic(&mut queue, cap, b"\x1b[<0;10;20M"));
+        assert_eq!(queue.len(), 12, "queue must stay untouched when atomic sequence does not fit");
+
+        // 4-byte UTF-8 emoji fits exactly in remaining 4 bytes -> enqueued completely.
+        assert!(enqueue_pty_atomic(&mut queue, cap, "😀".as_bytes()));
+        assert_eq!(queue.len(), 16);
+
+        // Queue full -> subsequent sequence dropped atomically.
+        assert!(!enqueue_pty_atomic(&mut queue, cap, b"\x1b[A"));
+        assert_eq!(queue.len(), 16);
+    }
+
+    #[test]
+    fn search_state_recomputes_when_dirty_after_resize_or_scrollback_shrink() {
+        let mut term = Terminal::with_config(20, 4, crate::term::color::DEFAULT_FG, crate::term::color::DEFAULT_BG, 50);
+        let mut parser = BoundedVteParser::new();
+        for i in 0..20 {
+            let line = format!("r{i:02} needle\r\n");
+            parser.advance(&mut term, line.as_bytes());
+        }
+
+        let mut search = SearchState {
+            query: "needle".to_string(),
+            ..SearchState::default()
+        };
+        search.recompute_with_term(&mut term, true);
+        assert_eq!(search.matches.len(), 20);
+        assert!(!search.dirty);
+
+        // Shrink scrollback (simulating reload_config) and mark search dirty.
+        term.set_max_scrollback(2);
+        search.dirty = true;
+
+        // Stepping while dirty must recompute first rather than jumping to evicted/stale abs_rows.
+        assert!(search.step_with_term(&mut term, false));
+        assert!(!search.dirty);
+        assert!(
+            search.matches.len() <= term.scrollback_len() + term.rows,
+            "matches must reflect shrunk scrollback"
+        );
+        for m in &search.matches {
+            assert!(m.abs_row < term.scrollback_len() + term.rows);
+        }
+
+        // Resize terminal (simulating update_grid_geometry) and mark dirty.
+        term.resize(12, 4);
+        search.dirty = true;
+        assert!(search.step_with_term(&mut term, true));
+        assert!(!search.dirty);
+        for m in &search.matches {
+            assert!(m.end_col < term.cols);
+        }
+
+        // Resize narrower than query: stepping while dirty recomputes to empty without panicking.
+        term.resize(4, 4);
+        search.dirty = true;
+        assert!(!search.step_with_term(&mut term, true));
+        assert!(!search.dirty);
+        assert!(search.matches.is_empty());
     }
 }
